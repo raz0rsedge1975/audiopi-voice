@@ -26,6 +26,9 @@ Raspbian 10 (Buster, 32 Bit, Python 3.7).
   ohne Grammatik nacherkannt.
 - **BTHome-Sensoren** (eigene ESP32/BME280/Metriful usw.), automatisch
   gefunden über alle Shellys im Netz, die BTHome-Geräte angelernt haben.
+- **Schalter** (in Arbeit): alle Gen2+-Shellys werden nach schaltbaren
+  Komponenten (`switch:N`, `light:N`) gefragt und mit Sprechnamen
+  aufgelistet; Schalten per Sprache folgt.
 - **Selbstheilung**: kein Netz → rote LED, Neuversuch jede Minute.
 - **Sprach-Cache**: feste Ansagen, Sensor-Bausteine und Messwerte werden
   vorberechnet. Messwerte („3, Grad Celsius“) werden mit kurzer Pause davor

@@ -5,6 +5,7 @@ config.json
 observers_cache.json
 devices_cache.json
 skills_cache.json
+switches_cache.json
 tts_cache/
 
 # Große Modelle / Stimmen (siehe README)

@@ -1455,10 +1455,18 @@ class SkillContext:
     """Was ein Skill nutzen darf: Sprache, Töne, Lautstärke, Player, Cache."""
 
     def __init__(self, speech, tones, volume, player, cache, base_dir,
-                 stats=None):
+                 stats=None, shellys=None):
         self.speech, self.tones, self.volume = speech, tones, volume
         self.player, self.cache, self.base_dir = player, cache, base_dir
         self._stats = stats
+        self._shellys = shellys
+
+    def shellys(self):
+        """(generation, [{id, host, name, model, gen}]) aller Gen2+-Shellys
+        der letzten Netzsuche; generation steigt mit jeder neuen Suche."""
+        if not self._shellys:
+            return 0, []
+        return self._shellys()
 
     def stats(self):
         """Programmdaten für Skills: Sensoren, Observer, Skills, Laufzeit…"""
@@ -2033,6 +2041,8 @@ class BleObserverRegistry:
         self.networks = []
         self.entries = self._load_cache()     # shelly-id -> {host, name, ...}
         self.gateways = {}                    # host -> ShellyGateway
+        self.shellys = []                     # alle Gen2+ der letzten Suche
+        self.generation = 0                   # zählt erfolgreiche Suchen
         self._rebuild()
 
     # --- Cache ---------------------------------------------------------
@@ -2089,6 +2099,13 @@ class BleObserverRegistry:
         found = self.scanner.find(self.networks, known,
                                   full=full and bool(self.networks))
         gen2 = {h: v for h, v in found.items() if "gen" in v[0]}
+        if gen2 or not self.shellys:
+            self.shellys = [{"id": d.get("id") or "host:" + h, "host": h,
+                             "name": d.get("name"),
+                             "model": d.get("app") or d.get("model") or "?",
+                             "gen": d.get("gen")}
+                            for h, (d, _) in sorted(gen2.items())]
+            self.generation += 1
         with ThreadPoolExecutor(max_workers=16) as pool:
             counts = dict(zip(gen2, pool.map(self._bthome_devices, gen2)))
 
@@ -3351,7 +3368,9 @@ class VoiceAssistant:
         s = self.s
         ctx = SkillContext(self.speech, self.tones, self.volume, self.player,
                            SkillCache(s.path(s.skills_cache)), s.base_dir,
-                           stats=self.stats)
+                           stats=self.stats,
+                           shellys=lambda: (self.observers.generation,
+                                            list(self.observers.shellys)))
         self.skills = SkillManager(ctx, s.path(s.skills_dir),
                                    s.path(s.skills_config))
         print("Lade Skills ...")
