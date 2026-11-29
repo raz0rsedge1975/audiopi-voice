@@ -1,0 +1,140 @@
+# audiopi-voice
+
+Offline-Sprachassistent für den Raspberry Pi: Wake-Word **„computer“**,
+Spracherkennung mit [Vosk](https://alphacephei.com/vosk/), Sprachausgabe mit
+[Piper](https://github.com/OHF-Voice/piper1-gpl) (Rückfall: espeak-ng).
+Liest BTHome-Sensoren über Shelly-BLE-Observer, spielt Radio und Audiodateien
+und ist über Skills erweiterbar.
+
+Entwickelt auf einem Raspberry Pi mit ReSpeaker/seeed 2-Mic HAT unter
+Raspbian 10 (Buster, 32 Bit, Python 3.7).
+
+## Funktionen
+
+- **Zweistufige Erkennung** wie bei Alexa: „computer“ → Signalton, blaue LED,
+  6 s Zuhörfenster → Befehl. Am Stück gesprochen geht auch.
+- **Tolerante Befehle**: Wortreihenfolge egal, Füllwörter am Rand werden
+  ignoriert, fehlende Wörter ergänzt („temperatur garage“), bei
+  Mehrdeutigkeit fragt der Assistent nach.
+- **Vorrang-Befehle** wie „stopp“ greifen überall im Satz.
+- **Frei-Befehle** für unbekannte Wörter („ente abspielen“): der Satz wird
+  ohne Grammatik nacherkannt.
+- **BTHome-Sensoren** (eigene ESP32/BME280/Metriful usw.), automatisch
+  gefunden über alle Shellys im Netz, die BTHome-Geräte angelernt haben.
+- **Selbstheilung**: kein Netz → rote LED, Neuversuch jede Minute.
+- **Sprach-Cache**: feste Ansagen, Sensor-Bausteine und Zahlen werden
+  vorberechnet.
+- **Hardware-Erkennung**: Mikrofon, Lautstärkeregler und LEDs automatisch.
+
+## Befehle (Auswahl)
+
+| Befehl | Wirkung |
+|---|---|
+| `befehle listen` / `skills listen` / `sensoren listen` | Übersichten |
+| `<ort> <messwert>`, z. B. `sensor garage temperatur` | Sensorwert |
+| `sensoren aktualisieren` / `sensoren suchen` | Observer neu abfragen / Netz durchsuchen |
+| `lauter`, `leiser`, `lautstärke eins … zehn`, `lautstärke` | Lautstärke |
+| `stopp` | beendet alles, was gerade läuft |
+| `wetter [<ort>] [morgen\|übermorgen]` | Wetter (Open-Meteo) |
+| `radio <sender>`, `radio`, `radio aus` | Internetradio (radio.garden) |
+| `<wort> abspielen` | Audiodatei aus `audio/` oder von Wikimedia Commons |
+| `wer bist du`, `info` | Selbstauskunft und Systemstatus |
+
+## Installation
+
+```bash
+sudo apt install python3-pyaudio espeak-ng mpv avahi-utils python3-spidev
+pip3 install vosk requests
+sudo raspi-config nonint do_spi 0        # nur für die LEDs des HAT
+
+git clone https://github.com/raz0rsedge1975/audiopi-voice.git ~/voice
+cd ~/voice
+```
+
+**Vosk-Modell** (deutsch, klein) nach `model/` entpacken:
+
+```bash
+wget https://alphacephei.com/vosk/models/vosk-model-small-de-0.15.zip
+unzip vosk-model-small-de-0.15.zip && mv vosk-model-small-de-0.15 model
+```
+
+**Piper-Stimme** nach `voices/`:
+
+```bash
+mkdir -p voices && cd voices
+wget https://huggingface.co/rhasspy/piper-voices/resolve/main/de/de_DE/kerstin/low/de_DE-kerstin-low.onnx
+wget https://huggingface.co/rhasspy/piper-voices/resolve/main/de/de_DE/kerstin/low/de_DE-kerstin-low.onnx.json
+cd ..
+```
+
+**Piper-Binary** nach `~/piper/`:
+
+```bash
+cd ~ && wget https://github.com/rhasspy/piper/releases/download/2023.11.14-2/piper_linux_armv7l.tar.gz
+tar xzf piper_linux_armv7l.tar.gz
+```
+
+Auf **Raspbian Buster** ist die glibc zu alt für das Binary. Dann die
+Bibliotheken aus Debian Bookworm nur entpacken (nicht installieren) und über
+`tools/piper-run` starten:
+
+```bash
+cd ~/piper && mkdir -p glibc debs
+wget -qO- http://deb.debian.org/debian/dists/bookworm/main/binary-armhf/Packages.gz | gunzip \
+  | awk '/^Package: /{p=$2} /^Filename: /{if(p=="libc6"||p=="libstdc++6"||p=="libgcc-s1") print $2}' \
+  | while read f; do wget -q -P debs "http://deb.debian.org/debian/$f"; done
+for d in debs/*.deb; do dpkg-deb -x "$d" glibc; done
+cp ~/voice/tools/piper-run ~/piper/ && chmod +x ~/piper/piper-run
+```
+
+Auf neueren Systemen kann in `config.json` stattdessen direkt
+`"piper_binary": "~/piper/piper"` stehen.
+
+**Start:**
+
+```bash
+cd ~/voice && python3 voice_commands.py
+```
+
+## Konfiguration
+
+- **`config.json`** – wird beim ersten Start mit allen Standardwerten
+  angelegt. Nur abweichende Werte nötig, `"auto"` = automatisch erkennen
+  (Mikrofon, Soundkarte, Regler, LEDs).
+- **`skills.json`** – Einstellungen der Skills (Radiosender, Wetterorte,
+  Audio). Bei `audiofile.contact` eine Kontaktadresse eintragen
+  (Wikimedia verlangt sie im User-Agent).
+
+Shelly-Geräte: BTHome-Geräte im Shelly **lokal** als Komponente anlegen und
+sinnvoll benennen – der Ort kommt aus dem Gerätenamen („Sensor Garage“ →
+„sensor garage“, Präfix „BLE“ wird entfernt).
+
+## Eigene Skills
+
+Eine Datei in `skills/` mit einer Klasse, die von `Skill` erbt (wird vom
+SkillManager bereitgestellt):
+
+```python
+class HalloSkill(Skill):
+    name = "hallo"           # Schlüssel in skills.json
+    title = "Hallo"          # Name für "skills listen"
+
+    def register(self, dispatcher):
+        dispatcher.register("sag hallo", self.hallo)
+
+    def hallo(self):
+        self.ctx.speech.say("Hallo!")
+
+    def help_text(self):
+        return "Hallo: sag hallo"
+```
+
+Über `self.ctx` stehen Sprachausgabe, Töne, Lautstärke, Player, Cache,
+Namensregeln (`ctx.text`) und Programmdaten (`ctx.stats()`) bereit.
+`dispatcher.register_free("wort", handler)` meldet Frei-Befehle an,
+`dispatcher.register_list("name", func)` Listen-Befehle.
+
+## Lizenz
+
+GPL-3.0 – siehe [LICENSE](LICENSE). Heruntergeladene Commons-Dateien stehen
+unter ihren eigenen Lizenzen (Angaben jeweils in der `.txt` daneben).

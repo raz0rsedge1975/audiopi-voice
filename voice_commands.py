@@ -1,0 +1,3165 @@
+#!/usr/bin/env python3
+import audioop
+import array
+import atexit
+import hashlib
+import importlib.util
+import ipaddress
+import itertools
+import json
+import math
+import os
+import queue
+import re
+import shutil
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import wave
+from concurrent.futures import ThreadPoolExecutor
+
+import pyaudio
+import requests
+from vosk import Model, KaldiRecognizer, SetLogLevel
+
+# -1: keine LOG-Zeilen, aber Warnungen (z. B. "Ignoring word missing in
+# vocabulary") werden weiterhin ausgegeben.
+SetLogLevel(-1)
+
+
+class SpokenText:
+    """Gemeinsame Regeln für sprechbare Namen und Zahlen.
+
+    Wird von Sensoren, Skills (über ctx.text) usw. genutzt, damit überall
+    dieselben Namen herauskommen.
+    """
+
+    NUMBERS = ["zwei", "drei", "vier", "fünf", "sechs"]
+
+    @staticmethod
+    def normalize(name):
+        """ "Halle (Saale)" -> "halle", "Bitterfeld-Wolfen" -> "bitterfeld
+        wolfen", "hund_bellt" -> "hund bellt"."""
+        text = re.sub(r"\(.*?\)", " ", (name or "").lower())
+        text = re.sub(r"[-_/]", " ", text)
+        text = re.sub(r"[^\w\s]", " ", text)
+        return " ".join(text.split())
+
+    @staticmethod
+    def strip_prefixes(text, prefixes):
+        """Führende Vorsilben entfernen ("ble garage" -> "garage")."""
+        words = text.split()
+        prefixes = {p.lower() for p in prefixes}
+        while len(words) > 1 and words[0] in prefixes:
+            words = words[1:]
+        return " ".join(words)
+
+    @classmethod
+    def unique(cls, name, existing):
+        """Name oder durchnummeriert ("temperatur zwei"); None = zu viele."""
+        if name not in existing:
+            return name
+        for n in cls.NUMBERS:
+            candidate = "{} {}".format(name, n)
+            if candidate not in existing:
+                return candidate
+        return None
+
+    @staticmethod
+    def number(value):
+        """Zahl sprechbar: -2.4 -> "minus 2"."""
+        n = int(round(value))
+        return "minus {}".format(-n) if n < 0 else str(n)
+
+
+class AudioHardware:
+    """Erkennt Mikrofon, Lautstärkeregler und LEDs automatisch.
+
+    Jeder Wert kann "auto" sein oder fest vorgegeben werden:
+    mic:           Teil des Gerätenamens, z. B. "seeed" / "USB"
+    sound_card / mixer_control: z. B. "seeed2micvoicec" / "Speaker"
+    leds:          "auto", "aus" oder {"num": 3, "bus": 0, "device": 1}
+    """
+
+    MIXER_CONTROLS = ("Speaker", "Master", "PCM", "Headphone", "Playback")
+    LED_BOARDS = {"seeed2mic": {"num": 3, "bus": 0, "device": 1}}
+
+    def __init__(self, mic="auto", sound_card="auto", mixer_control="auto",
+                 leds="auto"):
+        self.mic_hint, self.card_cfg = mic, sound_card
+        self.control_cfg, self.leds_cfg = mixer_control, leds
+        self.mic = (None, 1, "?")        # (geräteindex, kanäle, name)
+        self.mixer = None                # (karte, regler)
+        self.leds = None                 # dict für LedIndicator
+
+    @staticmethod
+    def _run(args):
+        try:
+            return subprocess.run(args, stdout=subprocess.PIPE,
+                                  stderr=subprocess.DEVNULL,
+                                  universal_newlines=True, timeout=5).stdout
+        except (OSError, subprocess.TimeoutExpired):
+            return ""
+
+    def cards(self):
+        """Kurznamen aller Wiedergabe-Karten aus "aplay -l"."""
+        return re.findall(r"^\S+ \d+: (\S+) \[", self._run(["aplay", "-l"]),
+                          re.M)
+
+    # --- Mikrofon --------------------------------------------------------
+    def _detect_mic(self):
+        pa = pyaudio.PyAudio()
+        try:
+            inputs = [pa.get_device_info_by_index(i)
+                      for i in range(pa.get_device_count())]
+            inputs = [d for d in inputs if d.get("maxInputChannels", 0) > 0]
+            chosen = None
+            if self.mic_hint not in (None, "", "auto"):
+                chosen = next((d for d in inputs if self.mic_hint.lower()
+                               in d["name"].lower()), None)
+                if not chosen:
+                    print("  Mikrofon '{}' nicht gefunden, nehme Standard"
+                          .format(self.mic_hint))
+            hardware = [d for d in inputs if "(hw:" in d["name"]]
+            if not chosen and len(hardware) == 1:
+                chosen = hardware[0]       # genau ein echtes Mikrofon
+            if not chosen:
+                try:
+                    chosen = pa.get_default_input_device_info()
+                except (IOError, OSError):
+                    chosen = inputs[0] if inputs else None
+            if not chosen:
+                return None, 1, "kein Aufnahmegerät"
+            channels = 2 if chosen.get("maxInputChannels", 1) >= 2 else 1
+            return chosen["index"], channels, chosen["name"]
+        finally:
+            pa.terminate()
+
+    # --- Lautstärke ------------------------------------------------------
+    def _has_volume(self, card, control):
+        out = self._run(["amixer", "-c", card, "sget", control])
+        return "Playback" in out and "%" in out
+
+    def _detect_mixer(self):
+        cards = self.cards() if self.card_cfg in (None, "", "auto") \
+            else [self.card_cfg]
+        controls = self.MIXER_CONTROLS \
+            if self.control_cfg in (None, "", "auto") else [self.control_cfg]
+        available = {card: re.findall(r"'([^']+)'", self._run(
+            ["amixer", "-c", card, "scontrols"])) for card in cards}
+        for control in controls:           # Regler-Priorität vor Karte
+            for card in cards:
+                if control in available[card] and \
+                        self._has_volume(card, control):
+                    return card, control
+        return None
+
+    # --- LEDs ------------------------------------------------------------
+    def _detect_leds(self):
+        cfg = self.leds_cfg
+        if isinstance(cfg, dict):
+            return cfg
+        if cfg in ("aus", "off", False, None):
+            return None
+        for card in self.cards():
+            for board, params in self.LED_BOARDS.items():
+                spi = "/dev/spidev{}.{}".format(params["bus"],
+                                                params["device"])
+                if board in card.lower() and os.path.exists(spi):
+                    return dict(params)
+        return None
+
+    def detect(self):
+        self.mic = self._detect_mic()
+        self.mixer = self._detect_mixer()
+        self.leds = self._detect_leds()
+        index, channels, name = self.mic
+        print("Hardware:")
+        print("  Mikrofon:   {} (Gerät {}, {} {})".format(
+            name, index, channels, "Kanal" if channels == 1 else "Kanäle"))
+        print("  Lautstärke: {}".format(
+            "{} / {}".format(*self.mixer) if self.mixer else "nicht gefunden"))
+        print("  LEDs:       {}".format(
+            "APA102 x{num} (SPI {bus}.{device})".format(**self.leds)
+            if self.leds else "keine"))
+        return self
+
+
+class AudioInput:
+    """Mikrofon-Aufnahme; Stereo wird zu Mono gemischt.
+
+    device_index/channels kommen aus AudioHardware.
+    """
+
+    def __init__(self, device_index=None, channels=1, rate=16000,
+                 chunk=4000):
+        self.chunk, self.channels = chunk, channels
+        self.pa = pyaudio.PyAudio()
+        self.stream = self.pa.open(
+            format=pyaudio.paInt16, channels=channels, rate=rate, input=True,
+            input_device_index=device_index, frames_per_buffer=chunk)
+
+    def read(self):
+        data = self.stream.read(self.chunk, exception_on_overflow=False)
+        if self.channels == 2:
+            return audioop.tomono(data, 2, 0.5, 0.5)
+        return data
+
+    def flush(self):
+        avail = self.stream.get_read_available()
+        if avail:
+            self.stream.read(avail, exception_on_overflow=False)
+
+    def close(self):
+        self.stream.stop_stream()
+        self.stream.close()
+        self.pa.terminate()
+
+
+class Vocabulary:
+    """Passt Phrasen an den Wortschatz des Vosk-Modells an.
+
+    Unbekannte Wörter werden mit Umschreibungen probiert (ss->ß, ae->ä,
+    oe->ö, ue->ü); klappt keine, gilt die Phrase als nicht erkennbar.
+    Wortprüfung, je nach Vosk-Version:
+      1. model.find_word()             (neuere Python-Wrapper)
+      2. _c.vosk_model_find_word()     (C-Bibliothek, z. B. Vosk 0.3.45)
+      3. Probe: Test-Recognizer bauen, Vosk-Warnungen auf stderr auswerten
+    """
+
+    PAIRS = {"ss": "ß", "ae": "ä", "oe": "ö", "ue": "ü"}
+    PATTERN = re.compile("(ss|ae|oe|ue)")
+    MISSING = re.compile(r"missing in vocabulary: '([^']*)'")
+
+    def __init__(self, model, rate=16000):
+        self.model, self.rate = model, rate
+        self.cache = {}
+        self.find = self._find_function()
+
+    def _find_function(self):
+        if hasattr(self.model, "find_word"):
+            print("Wortprüfung: model.find_word()")
+            return self.model.find_word
+        try:
+            from vosk import _c
+            handle = self.model._handle
+            _c.vosk_model_find_word(handle, b"test")
+            print("Wortprüfung: vosk_model_find_word (C)")
+            return lambda w: _c.vosk_model_find_word(handle, w.encode("utf-8"))
+        except (ImportError, AttributeError):
+            print("Wortprüfung: Probe über Test-Recognizer")
+            return None
+
+    def _probe(self, words):
+        """Menge der Wörter, die Vosk beim Grammatikaufbau verwirft."""
+        grammar = json.dumps(words + ["[unk]"], ensure_ascii=False)
+        sys.stderr.flush()
+        saved = os.dup(2)
+        with tempfile.TemporaryFile() as tmp:
+            os.dup2(tmp.fileno(), 2)
+            try:
+                KaldiRecognizer(self.model, self.rate, grammar)
+            finally:
+                os.dup2(saved, 2)
+                os.close(saved)
+            tmp.seek(0)
+            log = tmp.read().decode("utf-8", errors="ignore")
+        return set(self.MISSING.findall(log))
+
+    def _variants(self, word):
+        parts = self.PATTERN.split(word)
+        options = [[p, self.PAIRS[p]] if i % 2 else [p]
+                   for i, p in enumerate(parts)]
+        combos = ["".join(c) for c in itertools.product(*options)]
+        return sorted(combos[1:], key=lambda w: len(word) - len(w))
+
+    def word(self, word):
+        """Bekanntes Wort oder Variante zurückgeben, sonst None."""
+        if word not in self.cache:
+            candidates = [word] + self._variants(word)
+            if self.find:
+                known = [c for c in candidates if self.find(c) >= 0]
+            else:
+                missing = self._probe(candidates)
+                known = [c for c in candidates if c not in missing]
+            self.cache[word] = known[0] if known else None
+        return self.cache[word]
+
+    def adapt(self, phrase):
+        """(angepasste Phrase, None) oder (None, unbekanntes Wort)."""
+        words = []
+        for w in phrase.split():
+            found = self.word(w)
+            if found is None:
+                return None, w
+            words.append(found)
+        return " ".join(words), None
+
+
+class CommandRecognizer:
+    """Erkennt nur Phrasen aus der vorgegebenen Kommandoliste."""
+
+    def __init__(self, model, phrases, rate=16000):
+        grammar = json.dumps(phrases + ["[unk]"], ensure_ascii=False)
+        self.rec = KaldiRecognizer(model, rate, grammar)
+
+    @staticmethod
+    def _clean(text):
+        return " ".join(w for w in text.split() if w != "[unk]")
+
+    def feed(self, data):
+        """Finaler Text (ohne [unk]) oder None, solange noch gesprochen wird.
+        Der Rohtext mit [unk] (= unbekanntes Wort) steht in self.raw."""
+        if self.rec.AcceptWaveform(data):
+            self.raw = json.loads(self.rec.Result()).get("text", "")
+            return self._clean(self.raw)
+        return None
+
+    raw = ""
+
+    def partial(self):
+        """Zwischenergebnis: nicht leer, solange gerade jemand spricht."""
+        return self._clean(
+            json.loads(self.rec.PartialResult()).get("partial", ""))
+
+    def reset(self):
+        self.rec.Reset()
+
+
+class Utterance:
+    """Ein erkannter Satz: Text, Rohtext (mit [unk]) und Audio."""
+
+    def __init__(self, text, raw="", audio=b""):
+        self.text, self.raw, self.audio = text, raw, audio
+
+    @property
+    def has_unknown(self):
+        return "[unk]" in self.raw.split()
+
+
+class UtteranceBuffer:
+    """Hält das Audio des aktuellen Satzes (für die freie Nacherkennung).
+
+    max_seconds begrenzt den Speicher; ältere Teile fallen heraus.
+    """
+
+    def __init__(self, rate=16000, max_seconds=12):
+        self.max_bytes = rate * 2 * max_seconds
+        self.data = bytearray()
+
+    def append(self, chunk):
+        self.data.extend(chunk)
+        if len(self.data) > self.max_bytes:
+            del self.data[:len(self.data) - self.max_bytes]
+
+    def take(self):
+        """Audio seit dem letzten take()/clear() holen und leeren."""
+        audio, self.data = bytes(self.data), bytearray()
+        return audio
+
+    def clear(self):
+        self.data = bytearray()
+
+
+class FreeTranscriber:
+    """Erkennt gepuffertes Audio frei – mit dem vollen Wortschatz des
+    Modells, ohne Grammatik. Läuft nur auf Abruf (1–2 s auf dem Pi)."""
+
+    def __init__(self, model, rate=16000):
+        self.model, self.rate = model, rate
+
+    def transcribe(self, audio):
+        if not audio:
+            return ""
+        rec = KaldiRecognizer(self.model, self.rate)
+        rec.AcceptWaveform(audio)
+        return json.loads(rec.FinalResult()).get("text", "")
+
+
+class SpeechOutput:
+    """Spricht Antworten über den Speaker (offline, espeak-ng).
+
+    Der Text geht über stdin an espeak-ng, damit z. B. "-2 Grad" nicht als
+    Kommandozeilenoption interpretiert wird.
+    """
+
+    def __init__(self, voice="de", speed=150, device="default"):
+        self.voice, self.speed, self.device = voice, str(speed), device
+        self.spoken_count = 0          # zählt Ansagen (für den Ende-Ton)
+
+    def say(self, text):
+        self.spoken_count += 1
+        tts = subprocess.Popen(
+            ["espeak-ng", "-v", self.voice, "-s", self.speed,
+             "--stdin", "--stdout"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        play = subprocess.Popen(["aplay", "-q", "-D", self.device],
+                                stdin=tts.stdout)
+        tts.stdout.close()
+        tts.stdin.write(text.encode("utf-8"))
+        tts.stdin.close()
+        play.wait()
+        tts.wait()
+
+    def say_parts(self, parts):
+        self.say(" ".join(p for p in parts if p))
+
+    def preload(self, texts, low=False):
+        pass
+
+    def stop(self):
+        return None
+
+
+class PiperSpeech:
+    """Neuronale Sprachausgabe mit dem Piper-Binary als Dauerprozess.
+
+    - Satzweise: Texte werden in Sätze zerlegt; der erste Satz wird
+      abgespielt, während Piper die nächsten berechnet.
+    - Cache: jeder Satz landet als WAV in cache_dir und wird beim nächsten
+      Mal sofort abgespielt (LRU, begrenzt auf cache_mb).
+    - preload(texts): rechnet Texte im Hintergrund vor; echte Ansagen
+      haben dabei Vorrang.
+
+    binary:   Startskript für Piper (z. B. ~/piper/piper-run)
+    model:    Pfad zur .onnx-Stimme (die .onnx.json muss daneben liegen)
+    device:   ALSA-Ausgabegerät für aplay
+    fallback: Sprachausgabe, wenn Piper ausfällt (z. B. SpeechOutput)
+    """
+
+    SENTENCE = re.compile(r"(?<=[.!?])\s+")
+
+    def __init__(self, binary, model, device="default", fallback=None,
+                 cache_dir=None, cache_mb=100, idle_after=30):
+        self.binary, self.model = binary, model
+        self.device, self.fallback = device, fallback
+        self.voice = os.path.basename(model)
+        self.outdir = tempfile.mkdtemp(prefix="piper-")
+        self.cache_dir = cache_dir or os.path.join(self.outdir, "cache")
+        os.makedirs(self.cache_dir, exist_ok=True)
+        self.cache_bytes = cache_mb * 1024 * 1024
+        self.lock = threading.Lock()
+        self.pending = 0                 # wartende echte Ansagen
+        self.low_queue = queue.Queue()   # nur in Ruhephasen vorladen
+        self.idle_after = idle_after
+        self.last_say = time.time()
+        self.spoken_count = 0            # zählt Ansagen (für den Ende-Ton)
+        self.play_proc = None            # laufendes aplay
+        self.abort = False
+        self.queue = queue.Queue()
+        self.proc = None
+        self._start()
+        self._prune()
+        threading.Thread(target=self._preloader, daemon=True).start()
+
+    # --- Piper-Prozess -------------------------------------------------
+    def _start(self):
+        self.proc = subprocess.Popen(
+            [self.binary, "--model", self.model, "--output_dir", self.outdir],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, universal_newlines=True, bufsize=1)
+
+    def _stop(self):
+        if not self.proc:
+            return
+        if self.proc.poll() is None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+        for pipe in (self.proc.stdin, self.proc.stdout):
+            try:
+                pipe.close()
+            except OSError:
+                pass
+
+    def _restart(self):
+        print("Piper ausgefallen, starte neu ...")
+        self._stop()
+        self._start()
+
+    def _send(self, sentence):
+        self.proc.stdin.write(sentence + "\n")
+        self.proc.stdin.flush()
+
+    def _receive(self, sentence):
+        """Pfad der nächsten fertigen WAV lesen und in den Cache legen."""
+        path = self.proc.stdout.readline().strip()
+        if not path:
+            raise RuntimeError("Piper hat keine Datei geliefert")
+        target = self._cache_path(sentence)
+        shutil.move(path, target)
+        return target
+
+    # --- Cache ---------------------------------------------------------
+    def _cache_path(self, sentence):
+        key = hashlib.sha1("{}|{}".format(self.voice, sentence)
+                           .encode("utf-8")).hexdigest()
+        return os.path.join(self.cache_dir, key + ".wav")
+
+    def _cached(self, sentence):
+        path = self._cache_path(sentence)
+        if os.path.isfile(path):
+            os.utime(path, None)          # für LRU als "benutzt" markieren
+            return path
+        return None
+
+    def _prune(self):
+        try:
+            files = [os.path.join(self.cache_dir, f)
+                     for f in os.listdir(self.cache_dir) if f.endswith(".wav")]
+            files.sort(key=os.path.getmtime, reverse=True)
+            total = 0
+            for f in files:
+                total += os.path.getsize(f)
+                if total > self.cache_bytes:
+                    os.remove(f)
+        except OSError:
+            pass
+
+    # --- Ausgabe -------------------------------------------------------
+    def split(self, text):
+        text = " ".join(text.split())
+        return [p for p in self.SENTENCE.split(text) if p]
+
+    def _play(self, path):
+        if self.abort:
+            return
+        self.play_proc = subprocess.Popen(["aplay", "-q", "-D", self.device,
+                                           path])
+        self.play_proc.wait()
+        self.play_proc = None
+
+    def stop(self):
+        """Laufende Ansage abbrechen (für StopController)."""
+        proc = self.play_proc
+        if proc and proc.poll() is None:
+            self.abort = True
+            proc.terminate()
+            return "Sprachausgabe"
+        return None
+
+    def say(self, text):
+        sentences = self.split(text)
+        if not sentences:
+            return
+        self.spoken_count += 1
+        self.pending += 1
+        self.abort = False
+        try:
+            with self.lock:
+                self._say_locked(sentences)
+        finally:
+            self.pending -= 1
+            self.last_say = time.time()
+
+    # --- Ansage aus Teilen (Bausteine aus dem Cache) --------------------
+    @staticmethod
+    def _trim(samples, rate, threshold=400, margin=0.02):
+        """Stille am Anfang/Ende abschneiden (mit kleinem Rand)."""
+        n = len(samples)
+        start = next((i for i in range(n) if abs(samples[i]) > threshold), 0)
+        end = next((i for i in range(n - 1, -1, -1)
+                    if abs(samples[i]) > threshold), n - 1)
+        pad = int(rate * margin)
+        return samples[max(0, start - pad):min(n, end + 1 + pad)]
+
+    def _join(self, paths, gap=0.08):
+        """WAV-Bausteine getrimmt mit kurzer Pause zu einer Datei."""
+        out, params = array.array("h"), None
+        for path in paths:
+            with wave.open(path, "rb") as w:
+                params = params or w.getparams()
+                samples = array.array("h", w.readframes(w.getnframes()))
+            if out:
+                out.extend([0] * int(params.framerate * gap))
+            out.extend(self._trim(samples, params.framerate))
+        target = os.path.join(self.outdir, "parts.wav")
+        with wave.open(target, "wb") as w:
+            w.setnchannels(params.nchannels)
+            w.setsampwidth(params.sampwidth)
+            w.setframerate(params.framerate)
+            w.writeframes(out.tobytes())
+        return target
+
+    def say_parts(self, parts):
+        """Ansage aus Teilen, z. B. ["Garage: Temperatur", "5", "Grad
+        Celsius"]: feste Teile kommen aus dem Cache, nur Fehlendes wird
+        berechnet; alles wird als eine Datei abgespielt."""
+        parts = [" ".join(p.split()) for p in parts if p and p.strip()]
+        if not parts:
+            return
+        self.spoken_count += 1
+        self.pending += 1
+        self.abort = False
+        try:
+            with self.lock:
+                try:
+                    todo = []
+                    for p in parts:
+                        if p not in todo and not self._cached(p):
+                            todo.append(p)
+                    for p in todo:
+                        self._send(p)
+                    for p in todo:
+                        self._receive(p)
+                    self._play(self._join([self._cached(p) for p in parts]))
+                except (OSError, RuntimeError, ValueError, wave.Error,
+                        EOFError):
+                    self._restart()
+                    if self.fallback:
+                        self.fallback.say(" ".join(parts))
+        finally:
+            self.pending -= 1
+            self.last_say = time.time()
+
+    def _say_locked(self, sentences):
+        for attempt in (1, 2):
+            try:
+                todo = []
+                for s in sentences:              # ungecachte, ohne Doppelte
+                    if s not in todo and not self._cached(s):
+                        todo.append(s)
+                for sentence in todo:            # alles an Piper geben ...
+                    self._send(sentence)
+                for sentence in sentences:       # ... und abspielen, sobald
+                    path = self._cached(sentence)   # der Satz fertig ist
+                    if not path:
+                        path = self._receive(sentence)
+                    self._play(path)
+                return
+            except (OSError, RuntimeError, ValueError):
+                if attempt == 1:
+                    self._restart()
+                else:
+                    print("Piper nicht verfügbar, nutze Fallback")
+                    if self.fallback:
+                        self.fallback.say(" ".join(sentences))
+
+    # --- Vorladen ------------------------------------------------------
+    def preload(self, texts, low=False):
+        """Texte im Hintergrund vorberechnen (blockiert nicht).
+
+        low=True: nur in Ruhephasen (idle_after Sekunden ohne Ansage), damit
+        Vosk beim Start nicht ausgebremst wird – z. B. für Zahlen.
+        """
+        target = self.low_queue if low else self.queue
+        for text in texts:
+            for sentence in self.split(text):
+                target.put(sentence)
+
+    def _next(self):
+        """Nächster Vorlade-Satz: normale Queue zuerst, dann Ruhephasen."""
+        while True:
+            try:
+                return self.queue.get_nowait()
+            except queue.Empty:
+                pass
+            if time.time() - self.last_say >= self.idle_after:
+                try:
+                    return self.low_queue.get_nowait()
+                except queue.Empty:
+                    pass
+            try:
+                return self.queue.get(timeout=0.5)
+            except queue.Empty:
+                pass
+
+    def _preloader(self):
+        done = 0
+        while True:
+            sentence = self._next()
+            if sentence is None:
+                return
+            while self.pending:                  # echte Ansagen zuerst
+                time.sleep(0.2)
+            with self.lock:
+                if self._cached(sentence):
+                    continue
+                try:
+                    self._send(sentence)
+                    self._receive(sentence)
+                    done += 1
+                except (OSError, RuntimeError, ValueError):
+                    self._restart()
+            if self.queue.empty() and self.low_queue.empty() and done:
+                print("Sprach-Cache: {} Sätze vorberechnet".format(done))
+                done = 0
+
+    def close(self):
+        self.queue.put(None)
+        self._stop()
+        shutil.rmtree(self.outdir, ignore_errors=True)
+
+
+class SpeechFactory:
+    """Wählt Piper als Standard, espeak-ng (R2D2) als Fallback."""
+
+    @staticmethod
+    def create(binary, model, device="default", cache_dir=None):
+        fallback = SpeechOutput(device=device)
+        missing = [f for f in (binary, model, model + ".json")
+                   if not os.path.isfile(f)]
+        if missing:
+            print("Piper unvollständig ({}), nutze espeak-ng"
+                  .format(", ".join(missing)))
+            return fallback
+        print("Sprachausgabe: Piper ({})".format(os.path.basename(model)))
+        return PiperSpeech(binary, model, device, fallback,
+                           cache_dir=cache_dir)
+
+
+class ToneFeedback:
+    """Erzeugt kurze Signaltöne beim Start und spielt sie per aplay ab."""
+
+    TONES = {
+        "start": [(880, 0.09), (1320, 0.12)],   # aufsteigend: hört zu
+        "stop": [(660, 0.09), (440, 0.14)],     # absteigend: Fenster zu
+    }
+
+    def __init__(self, device="default", volume=0.4, rate=16000):
+        self.device = device
+        self.dir = tempfile.mkdtemp(prefix="tones-")
+        self.files = {name: self._write(name, seq, volume, rate)
+                      for name, seq in self.TONES.items()}
+
+    def _write(self, name, sequence, volume, rate):
+        path = os.path.join(self.dir, name + ".wav")
+        frames = bytearray()
+        fade = int(rate * 0.01)
+        for freq, dur in sequence:
+            n = int(rate * dur)
+            for i in range(n):
+                env = min(1.0, i / fade, (n - i) / fade)
+                sample = volume * env * math.sin(2 * math.pi * freq * i / rate)
+                frames += struct.pack("<h", int(sample * 32767))
+        with wave.open(path, "wb") as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(rate)
+            w.writeframes(bytes(frames))
+        return path
+
+    def play(self, name):
+        subprocess.run(["aplay", "-q", "-D", self.device, self.files[name]])
+
+    def close(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+
+class NullLeds:
+    """Ersatz, wenn keine LEDs ansteuerbar sind."""
+
+    def show(self, state):
+        pass
+
+    def close(self):
+        pass
+
+
+class LedIndicator:
+    """APA102-LEDs des ReSpeaker 2-Mic HAT per SPI (spidev).
+
+    num:        Anzahl LEDs (2-Mic HAT: 3)
+    bus/device: SPI-Bus und Chip-Select (2-Mic HAT: 0/1)
+    brightness: Helligkeit 0..31
+    """
+
+    COLORS = {
+        "off": (0, 0, 0),
+        "listen": (0, 0, 255),
+        "busy": (0, 255, 0),
+        "error": (255, 0, 0),
+    }
+
+    def __init__(self, num=3, bus=0, device=1, brightness=6):
+        import spidev
+        self.num, self.brightness = num, max(0, min(31, brightness))
+        self.spi = spidev.SpiDev()
+        self.spi.open(bus, device)
+        self.spi.max_speed_hz = 8000000
+        self.show("off")
+
+    @staticmethod
+    def create(**kwargs):
+        try:
+            leds = LedIndicator(**kwargs)
+        except (ImportError, OSError) as e:
+            print("LEDs nicht verfügbar ({}), weiter ohne LEDs".format(e))
+            return NullLeds()
+        print("LEDs: APA102 über SPI")
+        return leds
+
+    def show(self, state):
+        r, g, b = self.COLORS.get(state, (0, 0, 0))
+        frame = [0x00] * 4
+        frame += [0xE0 | self.brightness, b, g, r] * self.num
+        frame += [0xFF] * 4
+        self.spi.xfer2(frame)
+
+    def close(self):
+        self.show("off")
+        self.spi.close()
+
+
+class SystemStatus:
+    """Zustand der Geräteumgebung: ok / keine Shellys / kein Netz.
+
+    led_idle: LED-Zustand im Ruhezustand (nur bei Netzwerkfehler rot)
+    message:  Ansage nach dem Wake-Word, solange ein Fehler besteht
+    """
+
+    OK, NO_DEVICES, NO_NETWORK = "ok", "keine_observer", "kein_netz"
+    MESSAGES = {
+        NO_NETWORK: "Keine Netzwerkumgebung erkannt",
+        NO_DEVICES: "Keine BLE-Observer gefunden",
+    }
+    DETAILS = {
+        NO_NETWORK: "keine aktiven IPv4-Interfaces",
+        NO_DEVICES: "kein Shelly mit BTHome-Geräten erreichbar",
+    }
+
+    def __init__(self, retry_interval=60):
+        self.state, self.retry_interval = None, retry_interval
+        self.changed = False
+
+    @property
+    def degraded(self):
+        return self.state not in (None, self.OK)
+
+    @property
+    def message(self):
+        return self.MESSAGES.get(self.state)
+
+    @property
+    def led_idle(self):
+        return "error" if self.state == self.NO_NETWORK else "off"
+
+    def evaluate(self, networks, reachable):
+        """Neuen Zustand bestimmen; gibt den vorherigen zurück."""
+        new = self.NO_NETWORK if not networks else \
+            self.NO_DEVICES if not reachable else self.OK
+        previous = self.state
+        if new != previous:
+            self.state, self.changed = new, True
+            if new == self.OK:
+                if previous is not None:
+                    print(">>> Netzwerkumgebung wieder in Ordnung")
+            else:
+                print("!!! {} ({})".format(self.MESSAGES[new],
+                                           self.DETAILS[new]))
+                print("!!! Neuer Versuch alle {} s".format(
+                    self.retry_interval))
+        return previous
+
+    def take_changed(self):
+        changed, self.changed = self.changed, False
+        return changed
+
+
+class Feedback:
+    """Bündelt LED- und Tonrückmeldung für die Zustände der WakeSession."""
+
+    UNKNOWN = "Befehl unbekannt"
+
+    def __init__(self, leds, tones, speech=None, status=None):
+        self.leds, self.tones, self.speech = leds, tones, speech
+        self.status = status
+
+    def listening(self):
+        self.leds.show("listen")
+        self.tones.play("start")
+
+    def busy(self):
+        self.leds.show("busy")
+
+    def unknown(self, announce=False):
+        """Rot; mit announce zusätzlich Ansage und neuer Startton."""
+        self.leds.show("error")
+        if announce and self.speech:
+            self.speech.say(self.UNKNOWN)
+            self.leds.show("listen")
+            self.tones.play("start")
+        else:
+            time.sleep(0.3)
+            self.leds.show("listen")
+
+    def timeout(self):
+        self.idle()
+        self.tones.play("stop")
+
+    def warn(self):
+        """Fehlerzustand nach dem Wake-Word ansagen."""
+        if self.status and self.status.message and self.speech:
+            self.speech.say(self.status.message)
+
+    def spoken_count(self):
+        return getattr(self.speech, "spoken_count", 0)
+
+    def done(self):
+        """Ende-Ton nach einem Befehl mit Sprachausgabe."""
+        self.tones.play("stop")
+
+    def idle(self):
+        self.leds.show(self.status.led_idle if self.status else "off")
+
+    def close(self):
+        self.leds.close()
+        self.tones.close()
+
+
+class VolumeControl:
+    """Lautstärke der Ausgabe über den ALSA-Mixer (amixer -M, dB-gerecht).
+
+    card/control:    Soundkarte und Mixer-Regler (aus AudioHardware)
+    step:            Schrittweite für lauter/leiser in Prozent
+    minimum/maximum: Grenzen in Prozent (minimum > 0: nie ganz stumm)
+    state_file:      hier wird die Lautstärke für den nächsten Start gemerkt
+    """
+
+    NUMBERS = ["eins", "zwei", "drei", "vier", "fünf",
+               "sechs", "sieben", "acht", "neun", "zehn"]
+
+    def __init__(self, speech, tones, card=None, control=None,
+                 step=10, minimum=10, maximum=100,
+                 state_file="~/.voice_volume"):
+        self.speech, self.tones = speech, tones
+        self.card, self.control = card, control
+        self.step, self.minimum, self.maximum = step, minimum, maximum
+        self.state_file = os.path.expanduser(state_file)
+
+    def _amixer(self, *args):
+        return subprocess.run(
+            ["amixer", "-M", "-c", self.card] + list(args),
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            universal_newlines=True, check=True).stdout
+
+    def get(self):
+        match = re.search(r"\[(\d+)%\]", self._amixer("sget", self.control))
+        if not match:
+            raise ValueError("keine Prozentangabe von amixer")
+        return int(match.group(1))
+
+    def set(self, percent):
+        percent = max(self.minimum, min(self.maximum, int(percent)))
+        self._amixer("sset", self.control, "{}%".format(percent))
+        try:
+            with open(self.state_file, "w") as f:
+                f.write(str(percent))
+        except OSError:
+            pass
+        return percent
+
+    def available(self):
+        if not (self.card and self.control):
+            print("Lautstärke-Regelung nicht verfügbar: kein Mixer-Regler")
+            return False
+        try:
+            print("Lautstärke: {} {} % ({})".format(
+                self.control, self.get(), self.card))
+            return True
+        except (OSError, subprocess.CalledProcessError, ValueError) as e:
+            print("Lautstärke-Regelung nicht verfügbar: {}".format(e))
+            return False
+
+    def restore(self):
+        try:
+            with open(self.state_file) as f:
+                percent = int(f.read().strip())
+        except (OSError, ValueError):
+            return
+        print("Lautstärke wiederhergestellt: {} %".format(self.set(percent)))
+
+    def _change(self, direction):
+        try:
+            current = self.get()
+            if direction > 0:
+                if current >= self.maximum:
+                    self.speech.say("Maximale Lautstärke")
+                    return
+                target = (current // self.step + 1) * self.step
+            else:
+                if current <= self.minimum:
+                    self.speech.say("Minimale Lautstärke")
+                    return
+                target = (-(-current // self.step) - 1) * self.step
+            print("  Lautstärke {} % -> {} %".format(current, self.set(target)))
+        except (OSError, subprocess.CalledProcessError, ValueError) as e:
+            print("  Lautstärke-Fehler: {}".format(e))
+            return
+        self.tones.play("start")
+
+    def louder(self):
+        self._change(+1)
+
+    def quieter(self):
+        self._change(-1)
+
+    def level(self, n):
+        try:
+            print("  Lautstärke -> {} %".format(self.set(n * 10)))
+        except (OSError, subprocess.CalledProcessError, ValueError) as e:
+            print("  Lautstärke-Fehler: {}".format(e))
+            return
+        self.tones.play("start")
+
+    def announce(self):
+        try:
+            self.speech.say("Lautstärke {} Prozent".format(self.get()))
+        except (OSError, subprocess.CalledProcessError, ValueError):
+            self.speech.say("Lautstärke nicht lesbar")
+
+    def register(self, dispatcher):
+        self.ok = self.available()
+        if not self.ok:
+            return
+        self.restore()
+        dispatcher.register("lauter", self.louder, listed=False)
+        dispatcher.register("leiser", self.quieter, listed=False)
+        dispatcher.register("lautstärke", self.announce, listed=False)
+        for n, word in enumerate(self.NUMBERS, start=1):
+            dispatcher.register("lautstärke {}".format(word),
+                                lambda n=n: self.level(n), listed=False,
+                                group="lautstärke")
+        dispatcher.describe_group("lautstärke", "lautstärke eins … zehn")
+
+    def help_text(self):
+        if not getattr(self, "ok", False):
+            return ""
+        return "Lautstärke: lauter, leiser, oder Lautstärke eins bis zehn"
+
+
+class AudioPlayer:
+    """Spielt Dateien und Streams mit mpv im Hintergrund ab.
+
+    Für das Wake-Word wird die Wiedergabe "suspendiert": mpv wird beendet
+    (gibt das Audiogerät frei, damit Töne/Sprache sicher hörbar sind) und
+    danach neu gestartet – bei Dateien an der gemerkten Position.
+
+    audio_device: mpv-Ausgabegerät, z. B. "alsa/default"; None = mpv-Standard
+    volume:       Wiedergabelautstärke in % der Mixer-Lautstärke (mpv)
+    """
+
+    TAG = "voice-mpv-"             # Kennung eigener mpv-Prozesse
+
+    def __init__(self, audio_device=None, volume=40):
+        self.audio_device, self.volume = audio_device, volume
+        self.sock_path = os.path.join(tempfile.gettempdir(),
+                                      "{}{}.sock".format(self.TAG,
+                                                         os.getpid()))
+        self.proc = None
+        self.current = None        # {"source", "file", "title"}
+        self.suspended = None      # Startposition bei Fortsetzung
+        n = self.kill_orphans()
+        if n:
+            print("  {} verwaiste Wiedergabe{} beendet".format(
+                n, "" if n == 1 else "n"))
+        atexit.register(self.close)
+
+    def kill_orphans(self):
+        """Alle mpv-Prozesse dieses Programms beenden, die nicht der
+        aktuelle sind (z. B. nach einem Absturz übrig geblieben)."""
+        own = self.proc.pid if self.proc else None
+        killed = 0
+        for pid in filter(str.isdigit, os.listdir("/proc")):
+            try:
+                with open("/proc/{}/cmdline".format(pid), "rb") as f:
+                    args = f.read().split(b"\0")
+            except OSError:
+                continue
+            if int(pid) == own or not args or \
+                    not os.path.basename(args[0]).startswith(b"mpv"):
+                continue
+            if any(self.TAG.encode() in a for a in args):
+                try:
+                    os.kill(int(pid), signal.SIGTERM)
+                    killed += 1
+                except OSError:
+                    pass
+        return killed
+
+    def available(self):
+        return shutil.which("mpv") is not None
+
+    def _spawn(self, start=0):
+        cmd = ["mpv", "--no-video", "--really-quiet",
+               "--volume={}".format(self.volume),
+               "--input-ipc-server=" + self.sock_path]
+        if self.audio_device:
+            cmd.append("--audio-device=" + self.audio_device)
+        if start:
+            cmd.append("--start={:.1f}".format(start))
+        cmd.append(self.current["source"])
+        self.proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL,
+                                     stdout=subprocess.DEVNULL,
+                                     stderr=subprocess.DEVNULL)
+
+    def _kill(self):
+        if self.proc and self.proc.poll() is None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+        self.proc = None
+
+    def _position(self):
+        """Aktuelle Abspielposition (Sekunden) per mpv-IPC, sonst 0."""
+        try:
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            s.settimeout(1)
+            s.connect(self.sock_path)
+            s.sendall(b'{"command": ["get_property", "time-pos"]}\n')
+            data = b""
+            while b"\n" not in data:
+                data += s.recv(4096)
+            s.close()
+            for line in data.decode("utf-8", "ignore").splitlines():
+                msg = json.loads(line)
+                if "data" in msg and msg["data"] is not None:
+                    return float(msg["data"])
+        except (OSError, ValueError):
+            pass
+        return 0
+
+    def play(self, source, is_file=False, title=None):
+        self.stop()
+        if not self.available():
+            print("  mpv fehlt (sudo apt install mpv)")
+            return False
+        self.current = {"source": source, "file": is_file,
+                        "title": title or source}
+        print("  spiele:", self.current["title"])
+        self._spawn()
+        return True
+
+    def playing(self):
+        return self.proc is not None and self.proc.poll() is None
+
+    def stop(self):
+        """Wiedergabe beenden (auch angehaltene). Rückgabe: was lief."""
+        was = self.current["title"] if self.current else None
+        self._kill()
+        self.current, self.suspended = None, None
+        if self.kill_orphans() and not was:
+            was = "verwaiste Wiedergabe"
+        return was
+
+    def suspend(self):
+        """Vor dem Zuhören: Wiedergabe anhalten und Gerät freigeben."""
+        if self.playing():
+            pos = self._position() if self.current["file"] else 0
+            self._kill()
+            self.suspended = pos
+
+    def resume(self):
+        """Nach dem Befehl: angehaltene Wiedergabe fortsetzen."""
+        if self.suspended is not None and self.current:
+            start, self.suspended = self.suspended, None
+            self._spawn(start)
+
+    def poll(self):
+        """Dateiende erkennen und aufräumen."""
+        if self.proc and self.proc.poll() is not None \
+                and self.suspended is None:
+            self.proc, self.current = None, None
+
+    def close(self):
+        self.stop()
+        try:
+            os.remove(self.sock_path)
+        except OSError:
+            pass
+
+
+class StopController:
+    """Zentrales "stopp": beendet alles, was gerade läuft.
+
+    Komponenten melden sich mit register(name, funktion) an. Die Funktion
+    beendet ihre Aktion und gibt zurück, was lief (Text) – oder None.
+    """
+
+    def __init__(self):
+        self.targets = []
+
+    def register(self, name, func):
+        self.targets.append((name, func))
+
+    def stop_all(self):
+        stopped = []
+        for name, func in self.targets:
+            try:
+                result = func()
+            except Exception as e:
+                print("  stopp {}: {}".format(name, e))
+                continue
+            if result:
+                stopped.extend(result if isinstance(result, list)
+                               else ["{} ({})".format(name, result)
+                                     if isinstance(result, str)
+                                     and result != name else name])
+        print("  stopp: {}".format(", ".join(stopped) or "nichts lief"))
+        return stopped
+
+
+class SkillCache:
+    """Kleiner JSON-Speicher für Skills (z. B. aufgelöste Radio-IDs)."""
+
+    def __init__(self, path):
+        self.path = path
+        self.lock = threading.Lock()
+        try:
+            with open(path, encoding="utf-8") as f:
+                self.data = json.load(f)
+        except (OSError, ValueError):
+            self.data = {}
+
+    def get(self, skill, key, default=None):
+        return self.data.get(skill, {}).get(key, default)
+
+    def set(self, skill, key, value):
+        with self.lock:
+            self.data.setdefault(skill, {})[key] = value
+            try:
+                with open(self.path, "w", encoding="utf-8") as f:
+                    json.dump(self.data, f, ensure_ascii=False, indent=2)
+            except OSError as e:
+                print("  Cache nicht speicherbar: {}".format(e))
+
+
+class SkillContext:
+    """Was ein Skill nutzen darf: Sprache, Töne, Lautstärke, Player, Cache."""
+
+    def __init__(self, speech, tones, volume, player, cache, base_dir,
+                 stats=None):
+        self.speech, self.tones, self.volume = speech, tones, volume
+        self.player, self.cache, self.base_dir = player, cache, base_dir
+        self._stats = stats
+
+    def stats(self):
+        """Programmdaten für Skills: Sensoren, Observer, Skills, Laufzeit…"""
+        return self._stats() if self._stats else {}
+
+    def path(self, name):
+        """Relativer Pfad bezogen auf den Programmordner."""
+        return name if os.path.isabs(name) else \
+            os.path.join(self.base_dir, name)
+
+    text = SpokenText               # Namens-/Zahlenregeln für Skills
+
+    @staticmethod
+    def number(value):
+        """Zahl sprechbar machen: -2.4 -> "minus 2"."""
+        return SpokenText.number(value)
+
+
+class Skill:
+    """Basisklasse für Skills im Ordner skills/.
+
+    name:   Schlüssel in skills.json (dort u. a. "enabled": false möglich)
+    title:  sprechbarer Name für "liste skills" (Standard: name)
+    config: Abschnitt aus skills.json als dict
+
+    Überschreibbar: setup(), register(dispatcher), help_text(), poll(),
+    close(). setup() darf Netzwerkzugriffe machen (läuft einmal beim Start).
+    """
+
+    name = "skill"
+    title = None
+
+    def __init__(self, ctx, config):
+        self.ctx, self.config = ctx, config
+
+    def setup(self):
+        pass
+
+    def register(self, dispatcher):
+        pass
+
+    def help_text(self):
+        return ""
+
+    def poll(self):
+        pass
+
+    def stop(self):
+        """Bei "stopp": laufende Aktion beenden; Rückgabe was lief/None."""
+        return None
+
+    def close(self):
+        pass
+
+
+class SkillManager:
+    """Lädt alle Skills aus skills/*.py und konfiguriert sie per skills.json.
+
+    In den Skill-Dateien stehen Skill und SkillContext ohne Import bereit.
+    """
+
+    def __init__(self, ctx, skills_dir, config_path):
+        self.ctx, self.skills_dir = ctx, skills_dir
+        self.config = self._read_config(config_path)
+        self.skills = []
+        self.disabled = []          # Namen
+        self.failed = []            # (Name, Grund)
+
+    @staticmethod
+    def _read_config(path):
+        try:
+            with open(path, encoding="utf-8") as f:
+                return json.load(f)
+        except OSError:
+            print("Hinweis: {} fehlt, Skills ohne Konfiguration".format(path))
+        except ValueError as e:
+            print("Fehler in {}: {}".format(path, e))
+        return {}
+
+    def _load_module(self, path):
+        name = "skill_" + os.path.splitext(os.path.basename(path))[0]
+        spec = importlib.util.spec_from_file_location(name, path)
+        module = importlib.util.module_from_spec(spec)
+        module.Skill, module.SkillContext = Skill, SkillContext
+        spec.loader.exec_module(module)
+        return [obj for obj in vars(module).values()
+                if isinstance(obj, type) and issubclass(obj, Skill)
+                and obj is not Skill]
+
+    def load(self):
+        if not os.path.isdir(self.skills_dir):
+            print("Kein Skill-Ordner {}".format(self.skills_dir))
+            return
+        for fname in sorted(os.listdir(self.skills_dir)):
+            if not fname.endswith(".py") or fname.startswith("_"):
+                continue
+            path = os.path.join(self.skills_dir, fname)
+            try:
+                classes = self._load_module(path)
+            except Exception as e:
+                reason = self._reason(e)
+                print("Skill-Datei {} fehlerhaft: {}".format(fname, reason))
+                self.failed.append((os.path.splitext(fname)[0], reason))
+                continue
+            for cls in classes:
+                cfg = self.config.get(cls.name, {})
+                if cfg.get("enabled", True) is False:
+                    print("Skill {} deaktiviert".format(cls.name))
+                    self.disabled.append(cls.name)
+                    continue
+                try:
+                    skill = cls(self.ctx, cfg)
+                    skill.setup()
+                except Exception as e:
+                    reason = self._reason(e)
+                    print("Skill {} nicht gestartet: {}".format(cls.name,
+                                                               reason))
+                    self.failed.append((cls.name, reason))
+                    continue
+                self.skills.append(skill)
+                print("Skill geladen: {}".format(cls.name))
+
+    @staticmethod
+    def _reason(error):
+        if isinstance(error, SyntaxError):
+            return "SyntaxError in Zeile {}".format(error.lineno)
+        return "{}: {}".format(type(error).__name__, error)
+
+    @staticmethod
+    def title(skill):
+        return skill.title or skill.name
+
+    def register(self, dispatcher):
+        for skill in self.skills:
+            try:
+                skill.register(dispatcher)
+            except Exception as e:
+                print("Skill {}: Registrierung fehlgeschlagen: {}"
+                      .format(skill.name, e))
+        dispatcher.register_list("skills", self.announce)
+        dispatcher.register_list("fähigkeiten", self.announce, listed=False)
+
+    def announce(self):
+        """Gibt alle Skills mit Status aus (Konsole) und sagt sie an."""
+        print("Skills:")
+        for skill in self.skills:
+            print("  {:<12} {:<12} ({})".format("aktiv", skill.name,
+                                               self.title(skill)))
+        for name in self.disabled:
+            print("  {:<12} {}".format("deaktiviert", name))
+        for name, reason in self.failed:
+            print("  {:<12} {:<12} – {}".format("fehlerhaft", name, reason))
+
+        self.ctx.speech.say(self.text())
+
+    def text(self):
+        """Gesprochene Skill-Liste (auch zum Vorladen)."""
+        titles = sorted(self.title(s) for s in self.skills)
+        parts = ["Aktive Skills: {}".format(", ".join(titles)) if titles
+                 else "Keine Skills aktiv"]
+        extra = []
+        for count, word in ((len(self.disabled), "deaktiviert"),
+                            (len(self.failed), "fehlerhaft")):
+            if count:
+                extra.append("{} {} {}".format(
+                    count, "Skill" if count == 1 else "Skills", word))
+        if extra:
+            parts.append(", ".join(extra))
+        return ". ".join(parts) + "."
+
+    def poll(self):
+        for skill in self.skills:
+            try:
+                skill.poll()
+            except Exception as e:
+                print("Skill {}: {}".format(skill.name, e))
+
+    def stop(self):
+        """Alle Skills stoppen; Liste der Skills, die etwas beendet haben."""
+        stopped = []
+        for skill in self.skills:
+            try:
+                if skill.stop():
+                    stopped.append(self.title(skill))
+            except Exception as e:
+                print("Skill {}: {}".format(skill.name, e))
+        return stopped
+
+    def close(self):
+        for skill in self.skills:
+            try:
+                skill.close()
+            except Exception:
+                pass
+
+
+class SensorCatalog:
+    """BTHome-Objekt-IDs (https://bthome.io/format/) -> Messgröße + Einheit."""
+
+    OBJ_IDS = {
+        1: "batterie",
+        2: "temperatur", 69: "temperatur", 87: "temperatur", 88: "temperatur",
+        3: "luftfeuchtigkeit", 46: "luftfeuchtigkeit",
+        4: "luftdruck",
+        5: "helligkeit",
+        8: "taupunkt",
+        12: "spannung", 74: "spannung",
+        13: "feinstaub fein",   # PM2.5
+        14: "feinstaub grob",   # PM10
+        18: "kohlendioxid",
+        19: "voc",
+        20: "bodenfeuchte", 47: "bodenfeuchte",
+    }
+
+    UNITS = {
+        "batterie": "Prozent",
+        "temperatur": "Grad Celsius",
+        "luftfeuchtigkeit": "Prozent",
+        "luftdruck": "Hektopascal",
+        "helligkeit": "Lux",
+        "taupunkt": "Grad Celsius",
+        "spannung": "Volt",
+        "feinstaub fein": "Mikrogramm pro Kubikmeter",
+        "feinstaub grob": "Mikrogramm pro Kubikmeter",
+        "kohlendioxid": "Partikel pro Million",
+        "voc": "Mikrogramm pro Kubikmeter",
+        "bodenfeuchte": "Prozent",
+        # Werte ohne Standard-ID: Namen im Shelly vergeben
+        "luftqualität": "Punkte",
+        "schallpegel": "Dezibel",
+    }
+
+    # Englische Shelly-Standardnamen -> deutsche Messgröße
+    ENGLISH = {
+        "temperature": "temperatur", "temp": "temperatur",
+        "humidity": "luftfeuchtigkeit", "pressure": "luftdruck",
+        "illuminance": "helligkeit", "illumination": "helligkeit",
+        "lux": "helligkeit", "co2": "kohlendioxid",
+        "carbon dioxide": "kohlendioxid", "battery": "batterie",
+        "voltage": "spannung", "dewpoint": "taupunkt",
+        "dew point": "taupunkt", "moisture": "bodenfeuchte",
+        "soil moisture": "bodenfeuchte", "tvoc": "voc",
+        "pm2.5": "feinstaub fein", "pm10": "feinstaub grob",
+        "air quality": "luftqualität", "sound level": "schallpegel",
+    }
+
+    def measure(self, name, obj_id):
+        """Sensorname (ggf. übersetzt) hat Vorrang, sonst obj_id-Tabelle."""
+        if name:
+            raw = " ".join(name.lower().split())
+            return self.ENGLISH.get(raw) or SpokenText.normalize(raw) or None
+        return self.OBJ_IDS.get(obj_id)
+
+    def fallback(self, obj_id):
+        """Messgröße allein aus der obj_id (für unsprechbare Namen)."""
+        return self.OBJ_IDS.get(obj_id)
+
+    # Wortteile -> Einheit, für frei vergebene Namen (Reihenfolge zählt)
+    KEYWORDS = [
+        ("taupunkt", "Grad Celsius"), ("temp", "Grad Celsius"),
+        ("feucht", "Prozent"), ("druck", "Hektopascal"),
+        ("hell", "Lux"), ("licht", "Lux"), ("lux", "Lux"),
+        ("kohlendioxid", "Partikel pro Million"),
+        ("co2", "Partikel pro Million"),
+        ("feinstaub", "Mikrogramm pro Kubikmeter"),
+        ("voc", "Mikrogramm pro Kubikmeter"),
+        ("batterie", "Prozent"), ("akku", "Prozent"),
+        ("spannung", "Volt"), ("schall", "Dezibel"), ("lärm", "Dezibel"),
+        ("qualität", "Punkte"),
+    ]
+
+    def unit(self, *measures):
+        """Einheit zur ersten passenden Messgröße.
+
+        Aufruf mit (obj_id-Messgröße, Name, ...): die obj_id-Messgröße ist
+        eindeutig und hat Vorrang; frei vergebene Namen werden über
+        Wortteile erkannt (z. B. "luftfeuchte" -> Prozent).
+        """
+        for measure in measures:
+            if measure and measure in self.UNITS:
+                return self.UNITS[measure]
+        for measure in measures:
+            for key, unit in self.KEYWORDS:
+                if measure and key in measure:
+                    return unit
+        return ""
+
+
+class GatewayError(requests.RequestException):
+    """Gateway nicht erreichbar oder fehlerhafte Antwort (lesbare Meldung)."""
+
+
+class ShellyGateway:
+    """RPC-Zugriff auf ein Shelly mit BTHome-Komponenten.
+
+    connect_timeout: Sekunden für den Verbindungsaufbau (schwaches WLAN!)
+    read_timeout:    Sekunden für die Antwort
+    retries:         Wiederholungen bei Timeout/Verbindungsfehler
+    pause:           Sekunden Pause zwischen den Versuchen
+    """
+
+    def __init__(self, host, connect_timeout=8, read_timeout=10,
+                 retries=3, pause=1, name=None):
+        self.host, self.name = host, name or host
+        self.timeout = (connect_timeout, read_timeout)
+        self.retries, self.pause = retries, pause
+        self.url = "http://{}/rpc".format(host)
+
+    @staticmethod
+    def _describe(error):
+        if isinstance(error, requests.ConnectTimeout):
+            return "Zeitüberschreitung beim Verbinden"
+        if isinstance(error, requests.ReadTimeout):
+            return "keine Antwort"
+        return "Verbindung fehlgeschlagen"
+
+    def _call(self, method, params):
+        payload = {"id": 1, "method": method, "params": params}
+        for attempt in range(self.retries + 1):
+            try:
+                r = requests.post(self.url, json=payload,
+                                  timeout=self.timeout)
+                break
+            except (requests.ConnectionError, requests.Timeout) as e:
+                if attempt == self.retries:
+                    raise GatewayError("Gateway {}: {} ({} Versuche)".format(
+                        self.host, self._describe(e), attempt + 1))
+                time.sleep(self.pause)
+        try:
+            r.raise_for_status()
+            data = r.json()
+        except (requests.RequestException, ValueError) as e:
+            raise GatewayError("Gateway {}: ungültige Antwort ({})"
+                               .format(self.host, e))
+        if "error" in data:
+            raise GatewayError("Gateway {}: RPC-Fehler {}"
+                               .format(self.host, data["error"]))
+        return data["result"]
+
+    def call(self, method, params=None):
+        """Beliebiger RPC-Aufruf (z. B. Switch.Set)."""
+        return self._call(method, params or {})
+
+    def components(self, dynamic_only=True):
+        """Komponenten; dynamic_only=True liefert u. a. BTHome-Geräte und
+        -Sensoren (klein und schnell)."""
+        items, offset = [], 0
+        while True:
+            res = self._call("Shelly.GetComponents",
+                             {"offset": offset, "dynamic_only": dynamic_only})
+            items.extend(res.get("components", []))
+            offset = len(items)
+            if not res.get("components") or offset >= res.get("total", 0):
+                return items
+
+    def read(self, sensor_id):
+        data = self._call("BTHomeSensor.GetStatus", {"id": sensor_id})
+        ts = data.get("last_updated_ts")
+        age = time.time() - ts if ts else None
+        return data.get("value"), age
+
+
+class NetworkInfo:
+    """Erkennt die eigenen IPv4-Netze (alle aktiven Interfaces).
+
+    Übersprungen werden Loopback, Container-/VPN-Interfaces und link-local.
+    max_prefix: größere Netze als /max_prefix werden nur im /24 um die
+                eigene Adresse gescannt (Schutz vor Riesen-Scans)
+    """
+
+    SKIP = ("lo", "docker", "br-", "veth", "virbr", "tun", "tap", "wg",
+            "zt", "tailscale")
+
+    def __init__(self, max_prefix=22):
+        self.max_prefix = max_prefix
+
+    def _skip(self, ifname):
+        return ifname == "lo" or ifname.startswith(self.SKIP[1:])
+
+    @staticmethod
+    def _run(args):
+        try:
+            return subprocess.run(args, stdout=subprocess.PIPE,
+                                  stderr=subprocess.DEVNULL,
+                                  universal_newlines=True, timeout=5).stdout
+        except (OSError, subprocess.TimeoutExpired):
+            return ""
+
+    def _from_json(self):
+        try:
+            data = json.loads(self._run(["ip", "-j", "-4", "addr"]) or "[]")
+        except ValueError:
+            return None
+        found = []
+        for iface in data:
+            if iface.get("operstate") == "DOWN":
+                continue
+            for a in iface.get("addr_info", []):
+                if a.get("family") == "inet" and a.get("local"):
+                    found.append((iface.get("ifname", "?"),
+                                  "{}/{}".format(a["local"], a["prefixlen"])))
+        return found
+
+    def _from_text(self):
+        found = []
+        for line in self._run(["ip", "-4", "-o", "addr"]).splitlines():
+            m = re.match(r"\d+:\s+(\S+)\s+inet\s+(\S+)", line)
+            if m:
+                found.append((m.group(1), m.group(2)))
+        return found
+
+    @staticmethod
+    def _from_ioctl():
+        """Ohne "ip"-Kommando: Adresse/Netzmaske direkt vom Kernel."""
+        try:
+            import fcntl
+            names = os.listdir("/sys/class/net")
+        except (ImportError, OSError):
+            return []
+        found = []
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        for name in names:
+            try:
+                with open("/sys/class/net/{}/operstate".format(name)) as f:
+                    if f.read().strip() == "down":
+                        continue
+                req = struct.pack("256s", name[:15].encode())
+                addr = socket.inet_ntoa(
+                    fcntl.ioctl(sock.fileno(), 0x8915, req)[20:24])
+                mask = socket.inet_ntoa(
+                    fcntl.ioctl(sock.fileno(), 0x891b, req)[20:24])
+                found.append((name, "{}/{}".format(addr, mask)))
+            except OSError:
+                continue
+        sock.close()
+        return found
+
+    def interfaces(self):
+        """[(interface, IPv4Interface)] aller nutzbaren Adressen."""
+        raw = self._from_json() or self._from_text() or self._from_ioctl()
+        result = []
+        for ifname, cidr in raw:
+            ifname = ifname.split("@")[0]
+            try:
+                iface = ipaddress.ip_interface(cidr)
+            except ValueError:
+                continue
+            if self._skip(ifname) or iface.ip.is_loopback \
+                    or iface.ip.is_link_local:
+                continue
+            result.append((ifname, iface))
+        return result
+
+    def networks(self, verbose=True):
+        """[(interface, eigene IP, zu scannendes Netz)]."""
+        result, seen = [], set()
+        for ifname, iface in self.interfaces():
+            net = iface.network
+            if net.prefixlen < self.max_prefix:
+                small = ipaddress.ip_network("{}/24".format(iface.ip),
+                                             strict=False)
+                if verbose:
+                    print("  {}: Netz {} ist groß, scanne nur {}".format(
+                        ifname, net, small))
+                net = small
+            if net in seen:
+                continue
+            seen.add(net)
+            result.append((ifname, iface.ip, net))
+        return result
+
+
+class ShellyScanner:
+    """Findet Shellys (Gen2/Gen3) im Netz – ohne sie zu bewerten.
+
+    Scan in zwei Stufen, damit auch Geräte mit schwachem WLAN gefunden
+    werden: 1) TCP-Test auf Port 80 (mit zweitem Durchgang für Adressen
+    ohne Antwort), 2) http://<ip>/shelly nur für Adressen mit offenem Port.
+    Zusätzlich mDNS (avahi-browse, _shelly._tcp) und bekannte Adressen.
+    """
+
+    def __init__(self, workers=64, port_timeout=3.0, probe_timeout=(8, 10),
+                 probe_retries=2, mdns=True):
+        self.workers, self.port_timeout = workers, port_timeout
+        self.probe_timeout, self.probe_retries = probe_timeout, probe_retries
+        self.mdns_enabled = mdns
+
+    # --- einzelne Prüfungen ------------------------------------------------
+    def port_open(self, host, port=80):
+        try:
+            with socket.create_connection((host, port), self.port_timeout):
+                return True
+        except OSError:
+            return False
+
+    def probe(self, host):
+        """Antwort von http://<host>/shelly (mit Wiederholungen) oder None."""
+        for attempt in range(self.probe_retries + 1):
+            try:
+                r = requests.get("http://{}/shelly".format(host),
+                                 timeout=self.probe_timeout)
+                r.raise_for_status()
+                data = r.json()
+                return data if isinstance(data, dict) else None
+            except (requests.ConnectionError, requests.Timeout):
+                if attempt < self.probe_retries:
+                    time.sleep(1)
+            except (requests.RequestException, ValueError):
+                return None
+        return None
+
+    # --- Quellen -----------------------------------------------------------
+    def _mdns(self):
+        if not (self.mdns_enabled and shutil.which("avahi-browse")):
+            return set()
+        try:
+            out = subprocess.run(
+                ["avahi-browse", "-rpt", "_shelly._tcp"],
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                universal_newlines=True, timeout=10).stdout
+        except (OSError, subprocess.TimeoutExpired):
+            return set()
+        return {f[7] for f in (l.split(";") for l in out.splitlines())
+                if len(f) > 7 and f[0] == "=" and f[2] == "IPv4"}
+
+    def _open_hosts(self, networks):
+        """Stufe 1: Adressen mit offenem Port 80 (zwei Durchgänge)."""
+        todo = [str(ip) for _, own, net in networks
+                for ip in net.hosts() if ip != own]
+        found = set()
+        for attempt in (1, 2):
+            with ThreadPoolExecutor(max_workers=self.workers) as pool:
+                hits = list(pool.map(self.port_open, todo))
+            found |= {h for h, ok in zip(todo, hits) if ok}
+            todo = [h for h, ok in zip(todo, hits) if not ok]
+            if attempt == 1:
+                time.sleep(1)          # schlafende WLAN-Module wecken
+        return found
+
+    def find(self, networks, known=(), full=True):
+        """{host: (antwort von /shelly, {quellen})}.
+
+        full=False fragt nur die bekannten Adressen ab (schnell).
+        """
+        sources = {}
+        for host in known:
+            sources.setdefault(host, set()).add("Cache")
+        if full:
+            for host in self._mdns():
+                sources.setdefault(host, set()).add("mDNS")
+            for host in self._open_hosts(networks):
+                sources.setdefault(host, set()).add("Scan")
+        hosts = sorted(sources)
+        with ThreadPoolExecutor(max_workers=16) as pool:
+            answers = list(pool.map(self.probe, hosts))
+        return {h: (a, sources[h]) for h, a in zip(hosts, answers) if a}
+
+
+class BleObserverRegistry:
+    """Verwaltet die BLE-Observer: Shellys mit angelernten BTHome-Geräten.
+
+    Alle anderen Shellys werden ignoriert. Gespeichert (cache_path) werden
+    nur Observer, wiedererkannt über ihre Shelly-ID (IP-Wechsel per DHCP).
+    Fehlt ein Observer bei max_misses vollständigen Suchen, fliegt er raus.
+    """
+
+    BTHOME = ("bthomedevice:", "bthomesensor:")
+
+    def __init__(self, netinfo, scanner, cache_path=None, max_misses=3):
+        self.netinfo, self.scanner = netinfo, scanner
+        self.cache_path, self.max_misses = cache_path, max_misses
+        self.networks = []
+        self.entries = self._load_cache()     # shelly-id -> {host, name, ...}
+        self.gateways = {}                    # host -> ShellyGateway
+        self._rebuild()
+
+    # --- Cache ---------------------------------------------------------
+    def _load_cache(self):
+        try:
+            with open(self.cache_path, encoding="utf-8") as f:
+                data = json.load(f)
+        except (OSError, ValueError, TypeError):
+            return {}
+        return data.get("observers", {})     # ältere Formate verwerfen
+
+    def _save_cache(self):
+        if not self.cache_path:
+            return
+        try:
+            with open(self.cache_path, "w", encoding="utf-8") as f:
+                json.dump({"observers": self.entries}, f,
+                          ensure_ascii=False, indent=2)
+        except OSError as e:
+            print("  Observer-Cache nicht speicherbar: {}".format(e))
+
+    def _rebuild(self):
+        old, self.gateways = self.gateways, {}
+        for entry in self.entries.values():
+            host = entry["host"]
+            gw = old.get(host) or ShellyGateway(host)
+            gw.name = entry.get("name") or host
+            self.gateways[host] = gw
+
+    # --- Prüfung -------------------------------------------------------
+    def _bthome_devices(self, host):
+        """Anzahl angelernter BTHome-Geräte; None = nicht abfragbar."""
+        try:
+            comps = ShellyGateway(host, retries=1).components()
+        except (requests.RequestException, ValueError, KeyError):
+            return None
+        devices = sum(1 for c in comps
+                      if c.get("key", "").startswith("bthomedevice:"))
+        sensors = sum(1 for c in comps
+                      if c.get("key", "").startswith("bthomesensor:"))
+        return devices or (1 if sensors else 0)
+
+    def discover(self, full=True, age=True):
+        """BLE-Observer suchen.
+
+        full=False: nur bekannte Observer prüfen (schnell).
+        age=False:  fehlende Observer nicht hochzählen (z. B. bei
+                    Wiederholungsversuchen im Fehlerzustand).
+        """
+        self.networks = self.netinfo.networks(verbose=full)
+        for ifname, own, net in self.networks:
+            print("  Netz {} über {} (eigene IP {})".format(net, ifname, own))
+        known = [e["host"] for e in self.entries.values()]
+        found = self.scanner.find(self.networks, known,
+                                  full=full and bool(self.networks))
+        gen2 = {h: v for h, v in found.items() if "gen" in v[0]}
+        with ThreadPoolExecutor(max_workers=16) as pool:
+            counts = dict(zip(gen2, pool.map(self._bthome_devices, gen2)))
+
+        print("BLE-Observer:")
+        seen, ignored = set(), len(found) - len(gen2)
+        for host, (data, sources) in sorted(gen2.items()):
+            count = counts.get(host)
+            dev_id = data.get("id") or "host:" + host
+            if count is None:                  # Abfrage fehlgeschlagen
+                print("  {:<16} {} – Komponenten nicht abfragbar".format(
+                    host, data.get("name") or dev_id))
+                continue
+            if count == 0:
+                ignored += 1
+                if dev_id in self.entries:     # hat kein BTHome mehr
+                    print("  {} hat keine BTHome-Geräte mehr – entfernt"
+                          .format(self.entries.pop(dev_id).get("name")))
+                continue
+            seen.add(dev_id)
+            self._store(dev_id, host, data, count, sources)
+        if ignored:
+            print("  {} weitere Shellys ohne BTHome ignoriert".format(
+                ignored))
+        if full and age and self.networks:
+            self._age(seen)
+        self._rebuild()
+        self._save_cache()
+        if not self.gateways:
+            print("  keine BLE-Observer gefunden")
+        return self.gateways
+
+    def _store(self, dev_id, host, data, count, sources):
+        for key in [k for k, e in self.entries.items()
+                    if e["host"] == host and k != dev_id]:
+            del self.entries[key]                  # alter Eintrag dieser IP
+        old = self.entries.get(dev_id, {})
+        name = data.get("name") or data.get("id") or host
+        if old.get("host") and old["host"] != host:
+            print("  {} hat neue IP: {} -> {}".format(name, old["host"], host))
+        model = data.get("app") or data.get("model") or "?"
+        self.entries[dev_id] = {"host": host, "name": name, "model": model,
+                                "misses": 0}
+        print("  {:<16} {:<18} {:<14} {} BTHome-Gerät{}   [{}]".format(
+            host, name, "{} Gen{}".format(model, data.get("gen")), count,
+            "" if count == 1 else "e", ", ".join(sorted(sources))))
+
+    def _age(self, seen):
+        for key in list(self.entries):
+            if key in seen:
+                continue
+            entry = self.entries[key]
+            entry["misses"] = entry.get("misses", 0) + 1
+            if entry["misses"] >= self.max_misses:
+                print("  {} ({}) {}x nicht gefunden – entfernt".format(
+                    entry.get("name"), entry["host"], entry["misses"]))
+                del self.entries[key]
+            else:
+                print("  {} ({}) nicht erreichbar ({}/{})".format(
+                    entry.get("name"), entry["host"], entry["misses"],
+                    self.max_misses))
+
+    def fetch(self):
+        """[(observer, BTHome-Komponenten oder None)] – parallel."""
+        gateways = list(self.gateways.values())
+        results = {}
+
+        def fetch(gw):
+            try:
+                results[gw.host] = gw.components()
+            except (requests.RequestException, ValueError, KeyError) as e:
+                print(e)
+                results[gw.host] = None
+
+        threads = [threading.Thread(target=fetch, args=(gw,), daemon=True)
+                   for gw in gateways]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        return [(gw, results.get(gw.host)) for gw in gateways]
+
+
+class SensorInventory:
+    """Liste der abfragbaren BTHome-Sensoren aller BLE-Observer.
+
+    Liest nur, schaltet nichts. Der Ort kommt aus dem Namen des
+    BTHome-Geräts ("BLE Garage" -> "garage"), die Messgröße aus dem
+    Sensornamen bzw. der obj_id (SensorCatalog).
+
+    Ergebnis: {ort: {befehlswort: (observer, sensor_id, messgröße,
+                                   messgröße_aus_obj_id)}}
+    """
+
+    def __init__(self, observers, catalog, prefix="BLE"):
+        self.observers, self.catalog = observers, catalog
+        self.verbose = True
+        self.prefix = prefix.lower()
+
+    def _location(self, device_name):
+        if not device_name:
+            return None
+        return SpokenText.strip_prefixes(
+            SpokenText.normalize(device_name), [self.prefix]) or None
+
+    @staticmethod
+    def _unique(measures, measure):
+        return SpokenText.unique(measure, measures)
+
+    @property
+    def network(self):            # für DeviceRefresher
+        return self.observers
+
+    def discover(self, verbose=True):
+        """Gibt (locations, Liste der erreichten Observer) zurück."""
+        return self.parse(self.observers.fetch(), verbose)
+
+    def parse(self, results, verbose=True):
+        """Sensoren aus den Komponenten aller Observer (siehe fetch())."""
+        self.verbose = verbose
+        locations, reachable = {}, set()
+        for gw, comps in results:
+            if comps is None:
+                continue
+            reachable.add(gw.host)
+            devices = {c["config"]["addr"].lower(): c["config"].get("name")
+                       for c in comps
+                       if c.get("key", "").startswith("bthomedevice:")}
+            for c in comps:
+                if not c.get("key", "").startswith("bthomesensor:"):
+                    continue
+                self._add(locations, gw, c["config"], devices)
+        return locations, reachable
+
+    def _log(self, text):
+        if self.verbose:
+            print(text)
+
+    def _add(self, locations, gw, cfg, devices):
+        dev_name = devices.get(cfg.get("addr", "").lower())
+        info = "bthomesensor:{} obj_id={} ({})".format(
+            cfg["id"], cfg.get("obj_id"), dev_name or "ohne Gerätename")
+        location = self._location(dev_name)
+        measure = self.catalog.measure(cfg.get("name"), cfg.get("obj_id"))
+        if not location or not measure:
+            self._log("  übersprungen: {} – {}".format(
+                info, "kein Ort" if not location else "unbekannte obj_id"))
+            return
+        measures = locations.setdefault(location, {})
+        word = self._unique(measures, measure)
+        if word is None:
+            self._log("  übersprungen: {} – zu viele Duplikate".format(info))
+            return
+        measures[word] = (gw, cfg["id"], measure,
+                          self.catalog.fallback(cfg.get("obj_id")))
+        self._log("  {:<12} {:<22} <- {}".format(location, word, info))
+
+
+class SensorAnnouncer:
+    """Sagt einen Sensorwert samt Ort und Einheit per Sprachausgabe an."""
+
+    GROUP = "sensor"
+
+    def __init__(self, locations, catalog, speech, max_age=1800, parts=True):
+        self.locations, self.catalog = locations, catalog
+        self.speech, self.max_age = speech, max_age
+        self.parts = parts and hasattr(speech, "say_parts")
+        self.spoken = {}   # (ort, messgröße) -> (ort, wort, einheiten-key)
+        self.skipped = set()
+        self.no_unit = set()
+
+    def _read(self, gw, sensor_id, notice_after=2.0):
+        """Liest den Wert; dauert es länger, kommt ein kurzes "Moment"."""
+        result = {}
+
+        def worker():
+            try:
+                result["value"] = gw.read(sensor_id)
+            except Exception as e:
+                result["error"] = e
+
+        t = threading.Thread(target=worker, daemon=True)
+        t.start()
+        t.join(notice_after)
+        if t.is_alive():
+            self.speech.say("Moment")
+            t.join()
+        if "error" in result:
+            raise result["error"]
+        return result["value"]
+
+    @staticmethod
+    def _format(value):
+        return SpokenText.number(value)
+
+    def announce(self, location, measure):
+        location_key, measure_key = location, measure
+        gw, sensor_id = self.locations[location][measure][:2]
+        location, measure, _ = self.spoken.get(
+            (location, measure), (location, measure, None))
+        try:
+            value, age = self._read(gw, sensor_id)
+        except (requests.RequestException, KeyError, ValueError) as e:
+            print("  {}".format(e))
+            self.speech.say("Gateway {} antwortet nicht".format(location))
+            return
+        if value is None:
+            self.speech.say("{}: {} hat noch keinen Wert"
+                            .format(location.capitalize(), measure))
+            return
+        parts = [self._prefix(location, measure), self._format(value),
+                 self._unit(location_key, measure_key)]
+        if self.parts:
+            self.speech.say_parts(parts)
+        else:
+            self.speech.say(" ".join(p for p in parts if p))
+        if age is not None and age > self.max_age:
+            parts = ["Achtung, der Wert ist älter als",
+                     str(int(age // 60)), "Minuten"]
+            if self.parts:
+                self.speech.say_parts(parts)
+            else:
+                self.speech.say(" ".join(parts))
+
+    @staticmethod
+    def _prefix(location, measure):
+        return "{}: {}".format(location.capitalize(), measure.capitalize())
+
+    def list_text(self):
+        """Gesprochene Sensorliste, nach Ort gruppiert."""
+        by_loc = {}
+        for loc, meas, _ in self.spoken.values():
+            by_loc.setdefault(loc, []).append(meas)
+        if not by_loc:
+            return "Keine Sensoren gefunden"
+        return ". ".join("{}: {}".format(loc.capitalize(), ", ".join(
+            sorted(m))) for loc, m in sorted(by_loc.items())) + "."
+
+    def announce_list(self):
+        """Sprachbefehl "sensoren listen": Konsole ausführlich, Ansage kurz."""
+        print("Sensoren:")
+        for (loc, meas), (sloc, smeas, _) in sorted(self.spoken.items()):
+            gw, sid = self.locations[loc][meas][:2]
+            print("  {:<28} <- bthomesensor:{} auf {} ({})".format(
+                "{} {}".format(sloc, smeas), sid, gw.name, gw.host))
+        self.speech.say(self.list_text())
+
+    def preload_texts(self):
+        """Feste Bausteine: Anfänge aller Sensoren + alle Einheiten."""
+        texts = [self._prefix(l, m) for l, m, _ in self.spoken.values()]
+        texts += sorted(set(self.catalog.UNITS.values()))
+        texts += ["Achtung, der Wert ist älter als", "Minuten",
+                  self.list_text()]
+        return texts
+
+    @staticmethod
+    def preload_numbers():
+        """Häufige Messwerte: -30..110 und Luftdruck 950..1060."""
+        numbers = list(range(-30, 111)) + list(range(950, 1061))
+        return [SpokenText.number(n) for n in numbers]
+
+    def _unit(self, location, measure):
+        """Einheit: obj_id-Messgröße > Name im Shelly > gesprochenes Wort."""
+        entry = self.locations[location][measure]
+        fallback = entry[3] if len(entry) > 3 else None
+        spoken = self.spoken.get((location, measure), (None, None, None))
+        return self.catalog.unit(fallback, entry[2], spoken[1], measure)
+
+    def update(self, locations):
+        self.locations = locations
+        self.spoken = {}
+
+    def signature(self):
+        """Vergleichbarer Stand: {(ort, messgröße): (host, id, basis)}."""
+        return {(l, m): (e[0].host, e[1], e[2])
+                for l, ms in self.locations.items()
+                for m, e in ms.items()}
+
+    def spoken_name(self, location, measure):
+        loc, meas, _ = self.spoken.get((location, measure),
+                                       (location, measure, None))
+        return "{} {}".format(loc, meas)
+
+    def _word(self, dispatcher, measure, entry, used, loc):
+        """Sprechbares Wort + Einheiten-Key; Rückfall auf obj_id-Messgröße."""
+        base, fallback = entry[2], entry[3] if len(entry) > 3 else None
+        verbose, dispatcher.verbose = dispatcher.verbose, False
+        meas = dispatcher.adapt(measure)
+        dispatcher.verbose = verbose
+        if meas is not None:
+            return meas, base
+        if fallback and fallback != base:
+            for word in [fallback] + ["{} {}".format(fallback, n)
+                                      for n in SpokenText.NUMBERS]:
+                cand = dispatcher.adapt(word)
+                if cand and "{} {}".format(cand, loc) not in used:
+                    print("  {} -> {} (aus obj_id)".format(measure, cand))
+                    return cand, fallback
+        return None, base
+
+    def register(self, dispatcher):
+        dispatcher.clear(self.GROUP)
+        skipped, used = set(), set()
+        for location, measures in self.locations.items():
+            loc = dispatcher.adapt(location)
+            for measure, entry in measures.items():
+                meas, unit_key = (None, None) if loc is None else \
+                    self._word(dispatcher, measure, entry, used, loc)
+                if loc is None or meas is None:
+                    skipped.add((location, measure))
+                    continue
+                phrase = dispatcher.register(
+                    "{} {}".format(loc, meas),
+                    lambda l=location, m=measure: self.announce(l, m),
+                    listed=False, group=self.GROUP)
+                if phrase:
+                    used.add("{} {}".format(meas, loc))
+                    self.spoken[(location, measure)] = (loc, meas, unit_key)
+                    if not self._unit(location, measure) and \
+                            (location, measure) not in self.no_unit:
+                        self.no_unit.add((location, measure))
+                        print('  keine Einheit für "{}" (obj_id-Messgröße: {})'
+                              .format(measure, entry[3] if len(entry) > 3
+                                      else "?"))
+        for location, measure in sorted(skipped - self.skipped):
+            print('  Sensor "{} {}" nicht sprechbar – im Shelly umbenennen'
+                  .format(measure, location))
+        self.skipped = skipped
+
+    def help_text(self):
+        if not self.spoken:
+            return ""
+        measures = sorted({m for _, m, _ in self.spoken.values()})
+        locations = sorted({l for l, _, _ in self.spoken.values()})
+        return ("Sensoren: erst den Ort, dann den Messwert. Orte: {}. "
+                "Messwerte: {}".format(" oder ".join(locations),
+                                       ", ".join(measures)))
+
+
+class CommandDispatcher:
+    """Ordnet erkannte Phrasen (nach dem Wake-Word) Aktionen zu."""
+
+    def __init__(self, wake_word="computer", vocabulary=None):
+        self.vocabulary = vocabulary
+        self.actions = {}
+        self.listed = []
+        self.groups = {}
+        self.keys = {}          # sortierte Wörter -> Phrase (None = mehrdeutig)
+        self.priority = []      # Vorrang-Befehle (z. B. "stopp")
+        self.group_info = {}    # Gruppe -> Musterzeile für die Konsole
+        self.ambiguous = []     # Kandidaten der letzten mehrdeutigen Suche
+        self.free = {}          # Auslösewort -> handler(argument) -> bool
+        self.verbose = True
+        self.wake_word = self.adapt(wake_word) or wake_word
+
+    def adapt(self, phrase):
+        """Phrase in Modell-Schreibweise, None wenn nicht erkennbar."""
+        if not self.vocabulary:
+            return phrase
+        adapted, bad = self.vocabulary.adapt(phrase)
+        if adapted is None and self.verbose:
+            print('  Befehl "{}" übersprungen: Wort "{}" unbekannt'
+                  .format(phrase, bad))
+        elif adapted != phrase and self.verbose:
+            print("  {} -> {}".format(phrase, adapted))
+        return adapted
+
+    def register(self, phrase, func, listed=True, group=None,
+                 priority=False):
+        """Registriert die Phrase; gibt die genutzte Schreibweise zurück.
+
+        priority=True: Vorrang-Befehl – greift, sobald seine Wörter irgendwo
+        im Satz stehen (siehe find_priority).
+        """
+        phrase = self.adapt(phrase)
+        if phrase is None:
+            return None
+        if priority and phrase not in self.priority:
+            self.priority.append(phrase)
+        self.actions[phrase] = func
+        self._add_key(phrase)
+        if group:
+            self.groups.setdefault(group, set()).add(phrase)
+        if listed and phrase not in self.listed:
+            self.listed.append(phrase)
+        return phrase
+
+    @staticmethod
+    def _key(phrase):
+        return " ".join(sorted(phrase.split()))
+
+    def _add_key(self, phrase, warn=True):
+        key = self._key(phrase)
+        other = self.keys.get(key, phrase)
+        if key in self.keys and other != phrase:
+            if warn and other is not None:
+                print('  Warnung: "{}" und "{}" haben dieselben Wörter, '
+                      "nur exakte Reihenfolge gilt".format(other, phrase))
+            self.keys[key] = None
+        else:
+            self.keys[key] = phrase
+
+    def clear(self, group):
+        """Entfernt alle Befehle einer Gruppe (z. B. Sensoren)."""
+        for phrase in self.groups.pop(group, set()):
+            self.actions.pop(phrase, None)
+            if phrase in self.listed:
+                self.listed.remove(phrase)
+        self.keys = {}
+        for phrase in self.actions:
+            self._add_key(phrase, warn=False)
+
+    def commands(self, all_=False):
+        return list(self.actions) if all_ else list(self.listed)
+
+    def phrases(self):
+        """Grammatik: Wake-Word, Befehle allein und am Stück gesprochen,
+        dazu die Auslösewörter der Frei-Befehle."""
+        free = [w for w in self.free if w not in self.actions]
+        return ([self.wake_word] + list(self.actions) + free
+                + ["{} {}".format(self.wake_word, p)
+                   for p in list(self.actions) + free])
+
+    def match(self, command, tolerant=False):
+        """Registrierte Phrase zum Text (Reihenfolge egal) oder None.
+
+        tolerant=True: zusätzlich bis zu MAX_EXTRA überzählige Wörter am
+        Anfang/Ende ignorieren – nur wenn genau ein Befehl übrig bleibt.
+        """
+        command = " ".join(command.split())
+        if command in self.actions:
+            return command
+        phrase = self.keys.get(self._key(command))
+        if phrase or not tolerant:
+            return phrase
+        return self._tolerant(command) or self._complete(command)
+
+    def _complete(self, command):
+        """Fehlende Wörter ergänzen: Befehle, die alle gesprochenen Wörter
+        enthalten ("temperatur garage" -> "sensor garage temperatur").
+        Gewinner = wenigste Zusatzwörter; mehrdeutig -> self.ambiguous."""
+        self.ambiguous = []
+        words = set(command.split())
+        if not words:
+            return None
+        cands = [p for p in self.actions if words <= set(p.split())]
+        if not cands:
+            return None
+        extra = min(len(set(p.split())) - len(words) for p in cands)
+        best = sorted(p for p in cands
+                      if len(set(p.split())) - len(words) == extra)
+        if len(best) == 1 and (len(words) >= 2 or extra <= 1
+                               or len(cands) == 1):
+            print("  {} -> {} (ergänzt)".format(command, best[0]))
+            return best[0]
+        self.ambiguous = best
+        return None
+
+    @staticmethod
+    def distinguish(phrases):
+        """Unterscheidende Wörter je Kandidat: {"garage": "sensor garage
+        temperatur", "aussen": "sensor aussen temperatur"}."""
+        common = set.intersection(*(set(p.split()) for p in phrases))
+        labels = {}
+        for p in phrases:
+            label = " ".join(w for w in p.split() if w not in common)
+            labels[label or p] = p
+        return labels
+
+    def register_free(self, trigger, handler, example=None):
+        """Frei-Befehl: "<beliebige wörter> <trigger>", z. B. "ente
+        abspielen". Der handler bekommt die Wörter vor dem Auslösewort
+        (frei nacherkannt) und gibt True zurück, wenn er etwas tun konnte.
+        """
+        word = self.adapt(trigger)
+        if not word:
+            return None
+        self.free[word] = handler
+        if example:
+            self.describe_group("frei " + word, example)
+        return word
+
+    def free_trigger(self, text):
+        """Auslösewort eines Frei-Befehls im Text oder None."""
+        return next((w for w in text.split() if w in self.free), None)
+
+    def register_list(self, name, func, listed=True):
+        """Einheitliches Muster für Listen: "<name> listen"."""
+        return self.register("{} listen".format(name), func, listed=listed)
+
+    def describe_group(self, group, pattern):
+        """Musterzeile für "befehle listen", z. B. "wetter <ort> [morgen]"."""
+        self.group_info[group] = pattern
+
+    def group_of(self, phrase):
+        for group, phrases in self.groups.items():
+            if phrase in phrases:
+                return group
+        return None
+
+    def set_priority(self, phrases):
+        """Vorrang für bereits registrierte Befehle (z. B. aus config.json)."""
+        for phrase in phrases:
+            adapted = self.adapt(phrase)
+            if adapted in self.actions and adapted not in self.priority:
+                self.priority.append(adapted)
+            elif adapted not in self.actions:
+                print('  Vorrang-Befehl "{}" ist nicht registriert'.format(
+                    phrase))
+
+    def find_priority(self, text):
+        """Vorrang-Befehl, dessen Wörter zusammenhängend im Text stehen."""
+        words = text.split()
+        for phrase in sorted(self.priority, key=lambda p: -len(p.split())):
+            pw = phrase.split()
+            if phrase in self.actions and any(
+                    words[i:i + len(pw)] == pw
+                    for i in range(len(words) - len(pw) + 1)):
+                return phrase
+        return None
+
+    MAX_EXTRA = 2
+
+    def _tolerant(self, command):
+        words = command.split()
+        found = set()
+        for front in range(self.MAX_EXTRA + 1):
+            for back in range(self.MAX_EXTRA + 1):
+                if not front and not back:
+                    continue
+                part = words[front:len(words) - back]
+                if part:
+                    phrase = self.match(" ".join(part))
+                    if phrase:
+                        found.add(phrase)
+        if found:                    # die meisten Wörter genutzt gewinnt
+            best = max(len(p.split()) for p in found)
+            found = {p for p in found if len(p.split()) == best}
+        if len(found) == 1:
+            phrase = found.pop()
+            print("  {} -> {} (Füllwort ignoriert)".format(command, phrase))
+            return phrase
+        if found:
+            print("  {} mehrdeutig: {}".format(command, ", ".join(
+                sorted(found))))
+        return None
+
+    def unambiguous(self, command):
+        """Passt der Text auf einen Befehl, der nicht Teil eines längeren
+        Befehls ist? ("stopp" ja, "radio" nein wegen "radio mdr jump")."""
+        phrase = self.match(command)
+        if not phrase:
+            return None
+        words = set(phrase.split())
+        for other in self.actions:
+            if other != phrase and words < set(other.split()):
+                return None
+        return phrase
+
+    def execute(self, command, tolerant=False):
+        """Führt einen Befehl (ohne Wake-Word) aus; False wenn unbekannt."""
+        phrase = self.match(command, tolerant)
+        func = self.actions.get(phrase) if phrase else None
+        if func:
+            func()
+            return True
+        return False
+
+
+class DeviceRefresher:
+    """Aktualisiert Sensoren und Schalter: per Sprachbefehl sofort, im
+    Hintergrund zyklisch (interval). Im Fehlerzustand wird alle
+    status.retry_interval Sekunden das ganze Netz neu durchsucht.
+
+    Der Hintergrund-Thread macht nur die Netzwerkabfrage; übernommen wird
+    das Ergebnis im Hauptthread über poll(), damit Sprachausgabe und
+    Recognizer nie parallel angefasst werden.
+    """
+
+    def __init__(self, discovery, announcer, dispatcher, speech,
+                 interval=600, status=None):
+        self.discovery, self.announcer = discovery, announcer
+        self.network, self.status = discovery.network, status
+        self.dispatcher, self.speech = dispatcher, speech
+        self.interval = interval
+        self.results = queue.Queue()
+        self.stop_event = threading.Event()
+        self.dirty = False
+        self.thread = None
+
+    def start(self):
+        if self.interval or self.status:
+            self.thread = threading.Thread(target=self._run, daemon=True)
+            self.thread.start()
+
+    def stop(self):
+        self.stop_event.set()
+
+    def _wait(self):
+        if self.status and self.status.degraded:
+            return self.status.retry_interval
+        return self.interval or 3600
+
+    def _run(self):
+        while not self.stop_event.wait(self._wait()):
+            if self.status and self.status.degraded:
+                self.network.discover(full=True, age=False)
+            elif not self.interval:
+                continue
+            self.results.put(self.network.fetch())
+
+    def refresh_now(self):
+        """Sprachbefehl: bekannte Observer neu abfragen, Ergebnis ansagen."""
+        print("Frage BLE-Observer ab ...")
+        self._apply(self.network.fetch(), manual=True)
+
+    def search_now(self):
+        """Sprachbefehl: ganzes Netz nach BLE-Observern durchsuchen."""
+        print("Suche BLE-Observer im Netz ...")
+        self.network.discover(full=True)
+        self._apply(self.network.fetch(), manual=True)
+
+    def poll(self):
+        """Im Hauptthread aufrufen: übernimmt Hintergrund-Ergebnisse."""
+        while not self.results.empty():
+            self._apply(self.results.get(), manual=False)
+
+    def take_dirty(self):
+        """True, wenn sich die Befehle geändert haben (einmalig)."""
+        dirty, self.dirty = self.dirty, False
+        return dirty
+
+    def check(self, results):
+        """Systemzustand aus einem Abfrageergebnis bestimmen (Start)."""
+        reachable = [gw for gw, comps in results if comps is not None]
+        if self.status:
+            self.status.evaluate(self.network.networks, reachable)
+
+    def _apply(self, results, manual):
+        locations, reachable = self.discovery.parse(results, verbose=manual)
+        if self.status:
+            previous = self.status.evaluate(self.network.networks, reachable)
+            if previous not in (None, SystemStatus.OK) and \
+                    not self.status.degraded:
+                n = len(reachable)
+                self.speech.say("Netzwerk erkannt, {} gefunden".format(
+                    "ein BLE-Observer" if n == 1 else
+                    "{} BLE-Observer".format(n)))
+        if not reachable:
+            if manual:
+                self.speech.say("Kein BLE-Observer erreichbar")
+            return
+        old_sig = self.announcer.signature()
+        old_names = {k: self.announcer.spoken_name(*k) for k in old_sig}
+        # Sensoren nicht erreichter Gateways behalten statt "entfernt"
+        for loc, measures in self.announcer.locations.items():
+            for meas, entry in measures.items():
+                if entry[0].host not in reachable:
+                    locations.setdefault(loc, {}).setdefault(meas, entry)
+        self.announcer.update(locations)
+        new_sig = self.announcer.signature()
+        if new_sig == old_sig:
+            # spoken-Zuordnung wiederherstellen
+            self.dispatcher.verbose = False
+            self.announcer.register(self.dispatcher)
+            self.dispatcher.verbose = True
+            if manual:
+                self.speech.say("Keine Änderungen bei den Sensoren")
+            return
+        self.dispatcher.verbose = manual
+        self.announcer.register(self.dispatcher)
+        self.dispatcher.verbose = True
+        self.dirty = True
+        added = [self.announcer.spoken_name(*k)
+                 for k in new_sig if k not in old_sig]
+        removed = [old_names[k] for k in old_sig if k not in new_sig]
+        for name in added:
+            print("  neu: {}".format(name))
+        for name in removed:
+            print("  entfernt: {}".format(name))
+        self.speech.say(self._message(added, removed))
+
+    @staticmethod
+    def _describe(names, one, many):
+        if len(names) <= 3:
+            label = one if len(names) == 1 else many
+            return "{}: {}".format(label[0].upper() + label[1:],
+                                   ", ".join(names))
+        return "{} {}".format(len(names), many)
+
+    def _message(self, added, removed):
+        parts = []
+        for names, one, many in ((added, "Neuer Sensor", "neue Sensoren"),
+                                 (removed, "Sensor entfernt",
+                                  "Sensoren entfernt")):
+            if names:
+                parts.append(self._describe(names, one, many))
+        return ". ".join(parts) or "Sensorzuordnung aktualisiert"
+
+
+SensorRefresher = DeviceRefresher      # alter Name
+
+
+class WakeSession:
+    """Zweistufige Erkennung: erst Wake-Word, dann Befehl im Zeitfenster.
+
+    window: Sekunden, die nach dem Wake-Word auf den Befehl gewartet wird.
+            Solange gesprochen wird, läuft das Fenster nicht ab.
+    """
+
+    def __init__(self, dispatcher, feedback, window=6.0, player=None,
+                 done_tone=True, transcriber=None):
+        self.dispatcher, self.feedback = dispatcher, feedback
+        self.window, self.player = window, player
+        self.done_tone = done_tone
+        self.choices = {}             # Antwortwörter -> Befehl (Rückfrage)
+        self.transcriber = transcriber
+        self.deadline = None
+        self.unknown_said = False
+
+    @property
+    def listening(self):
+        return self.deadline is not None
+
+    def _open(self):
+        if self.player:
+            self.player.suspend()
+        self.unknown_said = False
+        self.choices = {}
+        self.feedback.listening()
+        self.feedback.warn()          # nur bei Fehlerzustand
+        self.deadline = time.time() + self.window
+
+    def _close(self):
+        self.deadline = None
+        self.choices = {}
+        if self.player:
+            self.player.resume()
+
+    def _run(self, command, tolerant=True, action=None):
+        """Befehl ausführen (oder action(), z. B. für Frei-Befehle)."""
+        self.feedback.busy()
+        if self.player:
+            self.player.suspend()      # auch bei "am Stück" gesprochen
+        before = self.feedback.spoken_count()
+        ok = action() if action else self.dispatcher.execute(command,
+                                                             tolerant)
+        if ok:
+            spoke = self.feedback.spoken_count() != before
+            started = self.player is not None and self.player.playing()
+            self.feedback.idle()
+            if self.done_tone and spoke and not started:
+                self.feedback.done()
+            self._close()
+        return ok
+
+    MAX_CHOICES = 3
+
+    def _ask(self):
+        """Bei 2-3 passenden Befehlen nachfragen; True = gefragt."""
+        cands = self.dispatcher.ambiguous
+        if not (2 <= len(cands) <= self.MAX_CHOICES):
+            return False
+        self.choices = self.dispatcher.distinguish(cands)
+        labels = list(self.choices)
+        question = "Meinst du {} oder {}?".format(", ".join(labels[:-1]),
+                                                  labels[-1])
+        print("  Rückfrage:", question)
+        if self.feedback.speech:
+            self.feedback.speech.say(question)
+        self.feedback.leds.show("listen")
+        self.feedback.tones.play("start")
+        self.deadline = time.time() + self.window
+        return True
+
+    def _answer(self, words):
+        """Antwort auf eine Rückfrage auswerten."""
+        for label, phrase in self.choices.items():
+            if set(label.split()) <= set(words):
+                print("  Antwort -> {}".format(phrase))
+                self.choices = {}
+                self._run(phrase, False)
+                return True
+        return False
+
+    def _free(self, words, utterance, force=False):
+        """Frei-Befehl ("ente abspielen"): Satz frei nacherkennen und das
+        Argument an den Handler geben. force=False: nur bei [unk]."""
+        trigger = self.dispatcher.free_trigger(" ".join(words))
+        if not (trigger and utterance and self.transcriber):
+            return False
+        if not (force or utterance.has_unknown):
+            return False
+        self.feedback.busy()
+        heard = self.transcriber.transcribe(utterance.audio)
+        print('  frei erkannt: "{}"'.format(heard))
+        wake = self.dispatcher.wake_word
+        free_words = [w for w in heard.split() if w != wake]
+        if trigger in free_words:
+            i = free_words.index(trigger)
+            arg = " ".join(free_words[:i]) or " ".join(free_words[i + 1:])
+        else:                     # Auslösewort frei leicht anders verstanden
+            arg = " ".join(w for w in free_words
+                           if not w.startswith(trigger[:5]))
+        arg = arg.strip()
+        if not arg:
+            return False
+        handler = self.dispatcher.free[trigger]
+        print("  Frei-Befehl: {} -> '{}'".format(trigger, arg))
+        self._run(None, action=lambda: handler(arg) is not False)
+        return True
+
+    def _priority(self, text):
+        """Vorrang-Befehl im Fenster oder zusammen mit dem Wake-Word."""
+        if not (self.listening or self.dispatcher.wake_word in text.split()):
+            return None
+        return self.dispatcher.find_priority(text)
+
+    def handle(self, text, utterance=None):
+        """Verarbeitet erkannten Text; True = Mikro leeren und Reset.
+        utterance (Text, Rohtext, Audio) wird für Frei-Befehle gebraucht."""
+        wake = self.dispatcher.wake_word
+        words = text.split()
+        phrase = self._priority(text)
+        if phrase:
+            print("  {} -> {} (Vorrang)".format(text, phrase))
+            self._run(phrase, False)
+            return True
+        if not self.listening:
+            if wake not in words:
+                if self.dispatcher.match(text):
+                    print("  {} (Fenster bereits geschlossen)".format(text))
+                return False
+            rest = " ".join(words[words.index(wake) + 1:])
+            if rest and self._free(rest.split(), utterance):
+                return True                       # z. B. "ente abspielen"
+            if rest and self._run(rest):          # am Stück gesprochen
+                return True
+            if rest and self._free(rest.split(), utterance, force=True):
+                return True
+            self._open()
+            if rest:
+                self._ask()
+            return True
+        while words and words[0] == wake:         # "computer" wiederholt
+            words = words[1:]
+        if not words:
+            self._open()
+            return True
+        if self.choices and self._answer(words):
+            return True
+        if self._free(words, utterance):          # unbekanntes Wort dabei
+            return True
+        if self._run(" ".join(words)):
+            return True
+        if self._free(words, utterance, force=True):
+            return True
+        if self._ask():
+            return True
+        print("  unbekannter Befehl:", " ".join(words))
+        if self.unknown_said:              # pro Fenster nur einmal ansagen
+            self.feedback.unknown()
+            return False
+        self.unknown_said = True
+        self.feedback.unknown(announce=True)
+        self.deadline = time.time() + self.window   # neu zuhören
+        return True                                  # Mikro leeren
+
+    def handle_partial(self, partial):
+        """Zwischenergebnis auswerten, ohne auf die Sprechpause zu warten.
+
+        Rückgabe: "flush" = Befehl ausgeführt (Mikro leeren + Reset),
+                  "reset" = Wake-Word erkannt (nur Recognizer zurücksetzen,
+                            damit der direkt folgende Befehl erhalten bleibt),
+                  None    = nichts zu tun.
+        """
+        wake = self.dispatcher.wake_word
+        words = partial.split()
+        if not words:
+            return None
+        phrase = self._priority(partial)
+        if phrase:
+            print("erkannt (sofort): {} -> {} (Vorrang)".format(partial,
+                                                                phrase))
+            self._run(phrase, False)
+            return "flush"
+        if not self.listening:
+            if wake not in words:
+                return None
+            rest = " ".join(words[words.index(wake) + 1:])
+            if rest:
+                if self.dispatcher.unambiguous(rest):
+                    print("erkannt (sofort):", partial)
+                    return "flush" if self._run(rest, False) else None
+                return None      # Satz läuft noch ("computer wetter ...")
+            print("erkannt (sofort):", wake)
+            self._open()
+            return "reset"
+        while words and words[0] == wake:
+            words = words[1:]
+        if words and self.dispatcher.unambiguous(" ".join(words)):
+            print("erkannt (sofort):", " ".join(words))
+            if self._run(" ".join(words), False):
+                return "flush"
+        self.keep_alive()
+        return None
+
+    def keep_alive(self):
+        """Während gesprochen wird, das Fenster offen halten."""
+        if self.listening:
+            self.deadline = max(self.deadline, time.time() + 1.5)
+
+    def tick(self):
+        """True, wenn das Fenster gerade abgelaufen ist."""
+        if self.listening and time.time() > self.deadline:
+            self.deadline = None
+            self.feedback.timeout()
+            if self.player:
+                self.player.resume()
+            return True
+        return False
+
+
+class CommandHelp:
+    """Gibt die gültigen Befehle auf Konsole und Speaker aus.
+
+    Auf der Konsole werden große Befehlsgruppen (z. B. Wetter mit vielen
+    Orten) zu einer Zeile mit Beispiel zusammengefasst.
+    """
+
+    GROUP_LIMIT = 30       # ab so vielen Befehlen: zusammenfassen
+
+    def __init__(self, dispatcher, speech, providers=()):
+        self.dispatcher, self.speech = dispatcher, speech
+        self.providers = providers
+
+    def text(self):
+        """Gesprochener Hilfetext (auch zum Vorladen in den Sprach-Cache)."""
+        parts = [p.help_text() for p in self.providers if p.help_text()]
+        cmds = self.dispatcher.commands()
+        if cmds:
+            liste = cmds[0] if len(cmds) == 1 else \
+                "{} und {}".format(", ".join(cmds[:-1]), cmds[-1])
+            parts.append("Weitere Befehle: {}".format(liste))
+        if not parts:
+            return "Es sind keine Befehle registriert"
+        return "Sage {}, warte auf den Ton, dann den Befehl. {}.".format(
+            self.dispatcher.wake_word, ". ".join(parts))
+
+    def console_lines(self):
+        wake = self.dispatcher.wake_word
+        single, groups = [], {}
+        for phrase in self.dispatcher.commands(all_=True):
+            group = self.dispatcher.group_of(phrase)
+            (groups.setdefault(group, []) if group else single).append(phrase)
+        lines = ["  {} {}".format(wake, p) for p in single]
+        info = self.dispatcher.group_info
+        for trigger in sorted(self.dispatcher.free):
+            pattern = info.get("frei " + trigger, "<…> " + trigger)
+            lines.append("  {} {}   (frei)".format(wake, pattern))
+        for group, phrases in sorted(groups.items()):
+            if group in info:
+                lines.append("  {} {}   ({} Befehle)".format(
+                    wake, info[group], len(phrases)))
+            elif len(phrases) <= self.GROUP_LIMIT:
+                lines += ["  {} {}".format(wake, p) for p in phrases]
+            else:
+                lines.append("  {} {} …   ({} {}-Befehle)".format(
+                    wake, sorted(phrases)[0], len(phrases), group))
+        return lines
+
+    def announce(self):
+        print("Gültige Befehle:")
+        for line in self.console_lines():
+            print(line)
+        self.speech.say(self.text())
+
+
+class Settings:
+    """Alle Einstellungen: Standardwerte, überschreibbar per config.json.
+
+    In config.json stehen nur die Werte, die vom Standard abweichen sollen.
+    Fehlt die Datei, wird sie mit allen Standardwerten als Vorlage angelegt.
+    Pfade sind relativ zum Programmordner, sofern nicht absolut.
+    """
+
+    DEFAULTS = {
+        # Sprache
+        "wake_word": "computer",
+        "vosk_model": "model",
+        "piper_binary": "~/piper/piper-run",
+        "voice": "voices/de_DE-kerstin-low.onnx",
+        "tts_cache": "tts_cache",
+        # Bedienung
+        "window": 6.0,             # Sekunden Zuhörfenster
+        "done_tone": True,         # Ende-Ton nach Ansagen
+        "music_volume": 40,        # % der Mixer-Lautstärke für Radio/Audio
+        "volume_step": 10,         # % pro lauter/leiser
+        "volume_min": 10,          # % untere Grenze
+        "priority_commands": ["stopp", "stop"],   # greifen überall im Satz
+        # Hardware: "auto" = automatisch erkennen
+        "mic": "auto",             # oder Teil des Gerätenamens, z. B. "USB"
+        "sound_card": "auto",      # oder z. B. "seeed2micvoicec"
+        "mixer_control": "auto",   # oder z. B. "Speaker"
+        "leds": "auto",            # "aus" oder {"num": 3, "bus": 0, "device": 1}
+        # Geräte
+        "refresh_interval": 600,   # s, Hintergrundabfrage der Observer
+        "retry_interval": 60,      # s, im Fehlerzustand
+        "observer_cache": "observers_cache.json",
+        # Skills
+        "skills_dir": "skills",
+        "skills_config": "skills.json",
+        "skills_cache": "skills_cache.json",
+    }
+
+    def __init__(self, base_dir=None, config_file="config.json"):
+        self.base_dir = base_dir or os.path.dirname(os.path.abspath(__file__))
+        for key, value in self.DEFAULTS.items():
+            setattr(self, key, value)
+        self.config_path = self.path(config_file)
+        self._load()
+
+    def _load(self):
+        if not os.path.isfile(self.config_path):
+            self._write_template()
+            return
+        try:
+            with open(self.config_path, encoding="utf-8") as f:
+                data = json.load(f)
+        except (OSError, ValueError) as e:
+            print("!!! {} fehlerhaft ({}), nutze Standardwerte".format(
+                self.config_path, e))
+            return
+        for key, value in data.items():
+            if key.startswith("_"):
+                continue
+            if key not in self.DEFAULTS:
+                print("  config.json: unbekannter Eintrag '{}' ignoriert"
+                      .format(key))
+                continue
+            setattr(self, key, value)
+        print("Konfiguration: {}".format(self.config_path))
+
+    def _write_template(self):
+        data = {"_hinweis": "Nur abweichende Werte nötig; 'auto' = "
+                            "automatisch erkennen."}
+        data.update(self.DEFAULTS)
+        try:
+            with open(self.config_path, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False, indent=2)
+            print("Konfiguration angelegt: {}".format(self.config_path))
+        except OSError as e:
+            print("  config.json nicht anlegbar: {}".format(e))
+
+    def path(self, value):
+        value = os.path.expanduser(value)
+        return value if os.path.isabs(value) else \
+            os.path.join(self.base_dir, value)
+
+
+class VoiceAssistant:
+    """Baut alle Komponenten aus den Settings zusammen und betreibt die
+    Hauptschleife: Mikrofon -> Vosk -> WakeSession -> Befehle."""
+
+    PRELOAD = [
+        "Bereit", "Moment", "Maximale Lautstärke", "Minimale Lautstärke",
+        "Keine Änderungen bei den Sensoren", "Kein BLE-Observer erreichbar",
+        "Keine Sensoren gefunden", "Der Wetterdienst ist nicht erreichbar",
+        "Kein Sender gespeichert", "Lautstärke nicht lesbar",
+        Feedback.UNKNOWN,
+    ] + list(SystemStatus.MESSAGES.values())
+
+    def __init__(self, settings):
+        self.s = settings
+        self.audio = self.recognizer = None
+        self.started = time.time()
+
+    def stats(self):
+        """Programmdaten (für Skills über ctx.stats())."""
+        skills = getattr(self, "skills", None)
+        status = getattr(self, "status", None)
+        return {
+            "wake_word": self.dispatcher.wake_word,
+            "voice": os.path.splitext(os.path.basename(self.s.voice))[0],
+            "piper": type(self.speech).__name__ == "PiperSpeech",
+            "skills": len(skills.skills) if skills else 0,
+            "sensors": len(self.announcer.spoken),
+            "observers": len(self.observers.gateways),
+            "commands": len(self.dispatcher.actions),
+            "uptime": time.time() - self.started,
+            "status": status.state if status else None,
+            "status_message": status.message if status else None,
+            "networks": [(i, str(ip), str(net)) for i, ip, net
+                         in self.observers.networks],
+        }
+
+    # --- Aufbau --------------------------------------------------------
+    def build(self):
+        self.hardware = AudioHardware(self.s.mic, self.s.sound_card,
+                                      self.s.mixer_control,
+                                      self.s.leds).detect()
+        self._build_speech()
+        self._build_recognition()
+        self._build_devices()
+        self._build_controls()
+        self._build_skills()
+        self._build_maintenance()
+        self._build_session()
+        self._preload()
+
+    def _build_speech(self):
+        s = self.s
+        self.speech = SpeechFactory.create(
+            s.path(s.piper_binary), s.path(s.voice),
+            cache_dir=s.path(s.tts_cache))
+        self.tones = ToneFeedback()
+
+    def _build_recognition(self):
+        print("Lade Vosk-Modell ...")
+        self.model = Model(self.s.path(self.s.vosk_model))
+        self.dispatcher = CommandDispatcher(
+            self.s.wake_word, vocabulary=Vocabulary(self.model))
+
+    def _build_devices(self):
+        """BLE-Observer finden und daraus die Sensorliste bilden."""
+        self.status = SystemStatus(self.s.retry_interval)
+        self.observers = BleObserverRegistry(
+            NetworkInfo(), ShellyScanner(),
+            self.s.path(self.s.observer_cache))
+        print("Suche BLE-Observer im Netz ...")
+        self.observers.discover(full=True)
+        results = self.observers.fetch()
+
+        self.catalog = SensorCatalog()
+        self.inventory = SensorInventory(self.observers, self.catalog)
+        print("BTHome-Sensoren:")
+        locations, _ = self.inventory.parse(results)
+        self.announcer = SensorAnnouncer(locations, self.catalog, self.speech)
+        print("Prüfe Befehle gegen den Wortschatz ...")
+        self.announcer.register(self.dispatcher)
+        self._results = results
+
+    def _build_controls(self):
+        s = self.s
+        card, control = self.hardware.mixer or (None, None)
+        self.volume = VolumeControl(self.speech, self.tones,
+                                    card=card, control=control,
+                                    step=s.volume_step, minimum=s.volume_min)
+        self.volume.register(self.dispatcher)
+        self.player = AudioPlayer(volume=s.music_volume)
+        self.stopper = StopController()
+        self.stopper.register("Wiedergabe", self.player.stop)
+        self.stopper.register("Sprachausgabe",
+                              getattr(self.speech, "stop", lambda: None))
+        self.dispatcher.register("stopp", self.stop_all)
+        self.dispatcher.register("stop", self.stop_all, listed=False)
+
+    def _build_skills(self):
+        s = self.s
+        ctx = SkillContext(self.speech, self.tones, self.volume, self.player,
+                           SkillCache(s.path(s.skills_cache)), s.base_dir,
+                           stats=self.stats)
+        self.skills = SkillManager(ctx, s.path(s.skills_dir),
+                                   s.path(s.skills_config))
+        print("Lade Skills ...")
+        self.skills.load()
+        self.skills.register(self.dispatcher)
+        self.stopper.register("Skills", self.skills.stop)
+
+    def _build_maintenance(self):
+        d = self.dispatcher
+        d.set_priority(self.s.priority_commands)
+        self.refresher = DeviceRefresher(
+            self.inventory, self.announcer, d, self.speech,
+            interval=self.s.refresh_interval, status=self.status)
+        self.refresher.check(self._results)
+        d.register("sensoren aktualisieren", self.refresher.refresh_now)
+        d.register("geräte aktualisieren", self.refresher.refresh_now,
+                   listed=False)
+        d.register("sensoren suchen", self.refresher.search_now)
+        d.register("geräte suchen", self.refresher.search_now, listed=False)
+        self.help = CommandHelp(
+            d, self.speech, providers=[self.announcer, self.volume]
+            + self.skills.skills)
+        d.register_list("befehle", self.help.announce)
+        d.register_list("sensoren", self.announcer.announce_list)
+
+    def _build_session(self):
+        s = self.s
+        leds = LedIndicator.create(**self.hardware.leds) \
+            if self.hardware.leds else NullLeds()
+        self.feedback = Feedback(leds, self.tones, self.speech, self.status)
+        self.buffer = UtteranceBuffer()
+        self.session = WakeSession(self.dispatcher, self.feedback,
+                                   window=s.window, player=self.player,
+                                   done_tone=s.done_tone,
+                                   transcriber=FreeTranscriber(self.model))
+        self.feedback.idle()          # LED je nach Systemzustand
+
+    def _preload(self):
+        self.speech.preload(self.PRELOAD
+                            + [self.help.text(), self.skills.text()]
+                            + self.announcer.preload_texts())
+        self.speech.preload(self.announcer.preload_numbers(), low=True)
+
+    def stop_all(self):
+        """Sprachbefehl "stopp": alles beenden, dann Ende-Ton."""
+        self.stopper.stop_all()
+        self.tones.play("stop")
+
+    # --- Betrieb -------------------------------------------------------
+    def _new_recognizer(self):
+        self.recognizer = CommandRecognizer(self.model,
+                                            self.dispatcher.phrases())
+
+    def _clear(self, flush=True):
+        if flush:
+            self.audio.flush()
+        self.recognizer.reset()
+        self.buffer.clear()
+
+    def _maintenance(self):
+        """Hintergrund-Ergebnisse übernehmen (nur im Ruhezustand)."""
+        if not self.session.listening:
+            self.refresher.poll()
+            self.skills.poll()
+            self.player.poll()
+            if self.status.take_changed():
+                self.feedback.idle()
+        if self.refresher.take_dirty():
+            self._new_recognizer()
+            self.audio.flush()
+            self.speech.preload([self.help.text()]
+                                + self.announcer.preload_texts())
+            print("Grammatik neu aufgebaut ({} Befehle)".format(
+                len(self.dispatcher.phrases())))
+
+    def _listen_once(self):
+        data = self.audio.read()
+        self.buffer.append(data)
+        text = self.recognizer.feed(data)
+        if text is not None:          # Satzende: Audio des Satzes abholen
+            utterance = Utterance(text, self.recognizer.raw,
+                                  self.buffer.take())
+        if text:
+            print("erkannt:", text if text == self.recognizer.raw
+                  else "{}  [{}]".format(text, self.recognizer.raw))
+            if self.session.handle(text, utterance):
+                self._clear()
+        else:
+            action = self.session.handle_partial(self.recognizer.partial())
+            if action:
+                self._clear(flush=(action == "flush"))
+        if self.session.tick():
+            self._clear()
+
+    def run(self):
+        try:
+            self.build()
+            index, channels, _ = self.hardware.mic
+            self.audio = AudioInput(device_index=index, channels=channels)
+            self._new_recognizer()
+            self.refresher.start()
+            self.speech.say("Bereit")
+            print("Höre zu ... (Strg+C beendet)")
+            while True:
+                self._maintenance()
+                self._listen_once()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            self.close()
+
+    def close(self):
+        """Räumt auf – auch nach einem Fehler mitten im Aufbau."""
+        parts = (("refresher", "stop"), ("skills", "close"),
+                 ("player", "close"), ("feedback", "close"),
+                 ("audio", "close"), ("speech", "close"))
+        for attr, method in parts:
+            closer = getattr(getattr(self, attr, None), method, None)
+            if closer:
+                try:
+                    closer()
+                except Exception as e:
+                    print("Fehler beim Beenden: {}".format(e))
+
+
+def main():
+    VoiceAssistant(Settings()).run()
+
+
+if __name__ == "__main__":
+    main()

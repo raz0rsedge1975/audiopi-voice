@@ -1,0 +1,8 @@
+#!/bin/sh
+# Startet das Piper-Binary mit einer mitgelieferten, neueren glibc.
+# Nötig auf älteren Systemen (z. B. Raspbian 10 "Buster", 32 Bit), deren
+# glibc zu alt für das Piper-Binary ist. Einrichtung: siehe README.
+P="$HOME/piper"; L="$P/glibc"
+LD=$(find "$L" -name 'ld-linux-armhf.so.3' | head -1)
+exec "$LD" --library-path "$P:$L/lib/arm-linux-gnueabihf:$L/usr/lib/arm-linux-gnueabihf" \
+     "$P/piper" --espeak_data "$P/espeak-ng-data" "$@"

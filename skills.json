@@ -1,0 +1,45 @@
+{
+  "audiofile": {
+    "folder": "audio",
+    "contact": "",
+    "commons": {
+      "katze": "cat meow",
+      "hund": "dog barking"
+    },
+    "files": {},
+    "max_mb": 5
+  },
+  "radio": {
+    "stations": [
+      {
+        "name": "mdr jump",
+        "query": "MDR JUMP"
+      },
+      {
+        "name": "mdr sachsen anhalt",
+        "query": "MDR Sachsen-Anhalt"
+      },
+      {
+        "name": "radio saw",
+        "query": "radio SAW"
+      },
+      {
+        "name": "elektro",
+        "id": "5jNCoHl0",
+        "title": "Electronica Vibes Pirate Radio GR"
+      }
+    ],
+    "place": ""
+  },
+  "weather": {
+    "place": "Dessau-Roßlau",
+    "latitude": 51.84,
+    "longitude": 12.24
+  },
+  "system": {
+    "max_seconds": 30,
+    "chars_per_second": 13,
+    "warn_temp": 70,
+    "warn_percent": 90
+  }
+}

@@ -1,0 +1,20 @@
+# Persönliche Einstellungen (wird beim ersten Start angelegt)
+config.json
+
+# Gerätespezifische Caches
+observers_cache.json
+devices_cache.json
+skills_cache.json
+tts_cache/
+
+# Große Modelle / Stimmen (siehe README)
+model/
+voices/
+
+# Heruntergeladene / eigene Audiodateien
+audio/
+
+# Python
+__pycache__/
+*.pyc
+*.part
