@@ -119,11 +119,12 @@ sudo ./tools/install-service.sh --uninstall   # Dienst ganz entfernen
 ```
 
 **Ausgaben:** Als Dienst schreibt das Programm nichts ins Journal oder
-Syslog (schont die microSD). Zum Mitlesen in `config.json` `"debug": true`
-setzen und `sudo systemctl restart audiopi-voice` – die Ausgaben erscheinen
-dann auf jedem Terminal (tty oder SSH), an dem der Dienst-Benutzer
-angemeldet ist, nach einer neuen Anmeldung innerhalb von 5 s. Von Hand
-gestartet gibt es die Ausgaben immer direkt im Terminal.
+Syslog (schont die microSD). Mit `"debug": true` (Standard) erscheinen die
+Ausgaben auf jedem Terminal (tty oder SSH), an dem der Dienst-Benutzer
+angemeldet ist, nach einer neuen Anmeldung innerhalb von 5 s. Mit
+`"debug": false` in `config.json` und `sudo systemctl restart
+audiopi-voice` gibt es gar keine Ausgaben. Von Hand gestartet gibt es die
+Ausgaben immer direkt im Terminal.
 
 Bei einem Absturz startet der Dienst nach 10 s neu. Eine zweite Instanz
 (z. B. von Hand gestartet, während der Dienst läuft) beendet sich sofort mit
@@ -136,7 +137,9 @@ unter `~/.config/systemd/user/` ablegen (ohne `User=`) und mit
 
 - **`config.json`** – wird beim ersten Start mit allen Standardwerten
   angelegt. Nur abweichende Werte nötig, `"auto"` = automatisch erkennen
-  (Mikrofon, Soundkarte, Regler, LEDs).
+  (Mikrofon, Soundkarte, Regler, LEDs). Neue Einstellungen aus späteren
+  Versionen werden beim Start mit ihrem Standardwert ans Ende angehängt,
+  eigene Werte bleiben unverändert.
 - **`skills.json`** – Einstellungen der Skills (Radiosender, Wetterorte,
   Audio). Bei `audiofile.contact` eine Kontaktadresse eintragen
   (Wikimedia verlangt sie im User-Agent).

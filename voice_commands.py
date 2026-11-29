@@ -3039,7 +3039,7 @@ class Settings:
         "ready_text": "Initialisierung abgeschlossen, ich bin empfangsbereit.",
         # Als Dienst: true = Ausgaben auf den Terminals des angemeldeten
         # Benutzers, false = keine Ausgaben (schont die microSD)
-        "debug": False,
+        "debug": True,
         # Aussprache-Korrekturen nur für die Sprachausgabe (nach Gehör)
         "pronunciation": {"BLE": "B L E", "WLAN": "W-LAN"},
         # Hardware: "auto" = automatisch erkennen
@@ -3084,6 +3084,25 @@ class Settings:
                 continue
             setattr(self, key, value)
         print("Konfiguration: {}".format(self.config_path))
+        self._add_missing(data)
+
+    def _add_missing(self, data):
+        """Neue Einstellungen mit Standardwert ans Ende der vorhandenen
+        config.json anhängen; eigene Werte und Reihenfolge bleiben.
+        Geschrieben wird nur, wenn wirklich etwas fehlt."""
+        missing = [k for k in self.DEFAULTS if k not in data]
+        if not missing:
+            return
+        for key in missing:
+            data[key] = self.DEFAULTS[key]
+        tmp = self.config_path + ".part"
+        try:
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False, indent=2)
+            os.replace(tmp, self.config_path)
+            print("  config.json ergänzt: {}".format(", ".join(missing)))
+        except OSError as e:
+            print("  config.json nicht ergänzbar: {}".format(e))
 
     def _write_template(self):
         data = {"_hinweis": "Nur abweichende Werte nötig; 'auto' = "
