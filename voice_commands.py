@@ -3,6 +3,7 @@ import audioop
 import array
 import atexit
 import decimal
+import fcntl
 import hashlib
 import importlib.util
 import ipaddress
@@ -2960,6 +2961,40 @@ class CommandHelp:
         self.speech.say(self.text())
 
 
+class InstanceLock:
+    """Verhindert zwei gleichzeitig laufende Instanzen (z. B. Dienst und
+    zusätzlich von Hand gestartet) – sonst streiten sie um Mikrofon und
+    Lautsprecher."""
+
+    def __init__(self, path):
+        self.path, self.file = path, None
+
+    def acquire(self):
+        self.file = open(self.path, "a+")
+        try:
+            fcntl.flock(self.file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            self.file.seek(0)
+            pid = self.file.read().strip() or "?"
+            print("!!! audiopi-voice läuft bereits (PID {}) – als Dienst? "
+                  "sudo systemctl stop audiopi-voice".format(pid))
+            sys.exit(1)
+        self.file.seek(0)
+        self.file.truncate()
+        self.file.write(str(os.getpid()))
+        self.file.flush()
+        return self
+
+    def release(self):
+        if self.file:
+            try:
+                fcntl.flock(self.file, fcntl.LOCK_UN)
+                self.file.close()
+            except OSError:
+                pass
+            self.file = None
+
+
 class Settings:
     """Alle Einstellungen: Standardwerte, überschreibbar per config.json.
 
@@ -3241,7 +3276,14 @@ class VoiceAssistant:
         if self.session.tick():
             self._clear()
 
+    @staticmethod
+    def _terminate(signum, frame):
+        """SIGTERM (kill, systemctl, Herunterfahren) wie Strg+C behandeln."""
+        raise KeyboardInterrupt
+
     def run(self):
+        self.lock = InstanceLock(self.s.path(".voice.lock")).acquire()
+        signal.signal(signal.SIGTERM, self._terminate)
         try:
             self.build()
             index, channels, _ = self.hardware.mic
@@ -3262,7 +3304,8 @@ class VoiceAssistant:
         """Räumt auf – auch nach einem Fehler mitten im Aufbau."""
         parts = (("refresher", "stop"), ("skills", "close"),
                  ("player", "close"), ("feedback", "close"),
-                 ("audio", "close"), ("speech", "close"))
+                 ("audio", "close"), ("speech", "close"),
+                 ("lock", "release"))
         for attr, method in parts:
             closer = getattr(getattr(self, attr, None), method, None)
             if closer:

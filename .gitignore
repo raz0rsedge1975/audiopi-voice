@@ -18,3 +18,6 @@ audio/
 __pycache__/
 *.pyc
 *.part
+
+# Sperrdatei gegen doppelte Instanzen
+.voice.lock

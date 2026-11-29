@@ -96,6 +96,31 @@ Auf neueren Systemen kann in `config.json` stattdessen direkt
 cd ~/voice && python3 voice_commands.py
 ```
 
+### Als Dienst (Autostart)
+
+```bash
+cd ~/voice && sudo ./tools/install-service.sh
+```
+
+Installiert `audiopi-voice` als systemd-Dienst und startet ihn sofort –
+auch nach jedem Neustart. Benutzer, Programmordner und Python-Pfad werden
+automatisch ermittelt.
+
+```bash
+sudo systemctl stop|start|restart|status audiopi-voice
+journalctl -u audiopi-voice -f                 # Ausgaben live ansehen
+sudo systemctl stop audiopi-voice && sudo systemctl disable audiopi-voice
+                                               # nicht mehr laufen lassen
+sudo ./tools/install-service.sh --uninstall   # Dienst ganz entfernen
+```
+
+Bei einem Absturz startet der Dienst nach 10 s neu. Eine zweite Instanz
+(z. B. von Hand gestartet, während der Dienst läuft) beendet sich sofort mit
+einem Hinweis. Auf Systemen mit Desktop und PulseAudio kann ein Systemdienst
+eventuell nicht auf den Ton zugreifen – dann die Unit als Benutzerdienst
+unter `~/.config/systemd/user/` ablegen (ohne `User=`) und mit
+`systemctl --user enable --now audiopi-voice` starten.
+
 ## Konfiguration
 
 - **`config.json`** – wird beim ersten Start mit allen Standardwerten
