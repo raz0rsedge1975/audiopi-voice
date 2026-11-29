@@ -195,6 +195,7 @@ class WeatherSkill(Skill):  # noqa: F821
             print("  weather: {}".format(e))
             self.ctx.speech.say("Der Wetterdienst ist nicht erreichbar")
             return
+        print("  Wetterdaten: Open-Meteo.com (CC BY 4.0)")
         daily = data["daily"]
         label = {0: "Heute", 1: "Morgen", 2: "Übermorgen"}[day]
         parts = []

@@ -134,6 +134,36 @@ Namensregeln (`ctx.text`) und Programmdaten (`ctx.stats()`) bereit.
 `dispatcher.register_free("wort", handler)` meldet Frei-Befehle an,
 `dispatcher.register_list("name", func)` Listen-Befehle.
 
+## Verwendete Software und Datenquellen
+
+Das Programm bindet keine fremde Software ein, die eine andere Lizenz
+erzwingt: Bibliotheken mit freizügigen Lizenzen werden importiert, Programme
+wie Piper, espeak-ng und mpv als eigene Prozesse aufgerufen. Modelle,
+Stimmen und Binaries sind nicht Teil dieses Repositories.
+
+| Komponente | Lizenz | Einbindung |
+|---|---|---|
+| [Vosk](https://alphacephei.com/vosk/) (Bibliothek) | Apache 2.0 | Python-Import |
+| Vosk-Modell `vosk-model-small-de-0.15` | Apache 2.0 | Daten (separat geladen) |
+| [Piper](https://github.com/rhasspy/piper) (Binary 2023.11.14-2) | MIT | eigener Prozess |
+| Piper-Stimme `de_DE-kerstin-low` | siehe Model Card | Daten (separat geladen) |
+| [espeak-ng](https://github.com/espeak-ng/espeak-ng) | GPL-3.0 | eigener Prozess |
+| [mpv](https://mpv.io/) | GPL-2.0+ / LGPL | eigener Prozess |
+| requests / PyAudio / spidev | Apache 2.0 / MIT / MIT | Python-Import |
+| glibc aus Debian Bookworm (nur Buster-Workaround) | LGPL | wird lokal entpackt |
+
+**Datenquellen zur Laufzeit:**
+
+- **Wetterdaten: [Open-Meteo.com](https://open-meteo.com/),
+  [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).** Die kostenlose
+  API ist nur für nicht-kommerzielle Nutzung freigegeben.
+- **Audiodateien: [Wikimedia Commons](https://commons.wikimedia.org/)** –
+  jede Datei unter eigener Lizenz; Urheber, Lizenz und Quelle werden in einer
+  `.txt` neben der Datei in `audio/` gespeichert.
+- **Übersetzungen: [Wikidata](https://www.wikidata.org/)**, CC0.
+- **Radio: [radio.garden](https://radio.garden/)** – inoffizielle,
+  undokumentierte Schnittstelle; es gelten deren Nutzungsbedingungen.
+
 ## Lizenz
 
 GPL-3.0 – siehe [LICENSE](LICENSE). Heruntergeladene Commons-Dateien stehen
