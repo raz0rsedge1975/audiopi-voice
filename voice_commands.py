@@ -48,6 +48,22 @@ class SpokenText:
                    "zehn elf zwölf dreizehn vierzehn fünfzehn sechzehn "
                    "siebzehn achtzehn neunzehn zwanzig").split()
 
+    TENS = {2: "zwanzig", 3: "dreißig", 4: "vierzig", 5: "fünfzig",
+            6: "sechzig", 7: "siebzig", 8: "achtzig", 9: "neunzig"}
+
+    @classmethod
+    def number_word(cls, n):
+        """Zahlwort für 0..99: 21 -> "einundzwanzig", 45 ->
+        "fünfundvierzig" (für Grammatik-Befehle, Vosk kennt keine Ziffern)."""
+        n = int(n)
+        if n < len(cls.DIGIT_WORDS):
+            return cls.DIGIT_WORDS[n]
+        tens, ones = divmod(n, 10)
+        if not ones:
+            return cls.TENS[tens]
+        unit = "ein" if ones == 1 else cls.DIGIT_WORDS[ones]
+        return "{}und{}".format(unit, cls.TENS[tens])
+
     @classmethod
     def digits_to_words(cls, text):
         """Freistehende Zahlen als Wörter (Vosk kennt keine Ziffern):
@@ -326,9 +342,24 @@ class AudioInput:
             return audioop.tomono(data, 2, 0.5, 0.5)
         return data
 
+    paused = False
+
+    def pause(self):
+        """Mikrofon physisch anhalten (Schlaf-Modus)."""
+        if not self.paused:
+            self.stream.stop_stream()
+            self.paused = True
+
+    def resume(self):
+        if self.paused:
+            self.stream.start_stream()
+            self.paused = False
+
     def flush(self):
         """Gepuffertes Audio (z. B. Signalton, eigene Ansage) verwerfen,
         dazu den Nachhall – sonst erkennt Vosk den Ton als Wort."""
+        if self.paused:
+            return
         avail = self.stream.get_read_available()
         if avail:
             self.stream.read(avail, exception_on_overflow=False)
@@ -1472,7 +1503,8 @@ class SkillContext:
     """Was ein Skill nutzen darf: Sprache, Töne, Lautstärke, Player, Cache."""
 
     def __init__(self, speech, tones, volume, player, cache, base_dir,
-                 stats=None, shellys=None):
+                 stats=None, shellys=None, sleep=None, settings=None):
+        self.sleep, self.settings = sleep, settings
         self.speech, self.tones, self.volume = speech, tones, volume
         self.player, self.cache, self.base_dir = player, cache, base_dir
         self._stats = stats
@@ -2897,6 +2929,11 @@ class WakeSession:
         self.feedback.warn()          # nur bei Fehlerzustand
         self.deadline = time.time() + self.window
 
+    def end(self):
+        """Zuhörfenster von außen schließen (z. B. vor dem Schlaf)."""
+        self._close()
+        self.feedback.idle()
+
     def _close(self):
         self.deadline = None
         self.choices = {}
@@ -3141,6 +3178,36 @@ class CommandHelp:
         self.speech.say(self.text())
 
 
+class SleepControl:
+    """Schlaf-Modus: für eine Zeit wird physisch nicht zugehört.
+
+    start() merkt nur die Zeit vor; die Hauptschleife hält dann das
+    Mikrofon an (step()) und startet es nach Ablauf wieder (wake())."""
+
+    MAX_MINUTES = 60
+
+    def __init__(self):
+        self.until = None
+
+    def start(self, minutes):
+        minutes = max(1, min(int(minutes), self.MAX_MINUTES))
+        self.until = time.time() + minutes * 60
+        return minutes
+
+    def active(self):
+        return self.until is not None
+
+    def expired(self):
+        return self.until is not None and time.time() >= self.until
+
+    def clear(self):
+        self.until = None
+
+    def until_text(self):
+        return time.strftime("%H:%M", time.localtime(self.until)) \
+            if self.until else "-"
+
+
 class InstanceLock:
     """Verhindert zwei gleichzeitig laufende Instanzen (z. B. Dienst und
     zusätzlich von Hand gestartet) – sonst streiten sie um Mikrofon und
@@ -3200,6 +3267,7 @@ class Settings:
         "speech_pause": 0.25,      # s Pause vor einem Messwert
         "number_pause": True,      # kurze Pause nach der Zahl ("3, Grad")
         "number_rate": 1.2,        # Messwerte langsamer (1.0 = normal)
+        "sleep_default": 10,       # min für "schlafe" ohne Zeitangabe
         "ready_text": "Initialisierung abgeschlossen, ich bin empfangsbereit.",
         # Als Dienst: true = Ausgaben auf den Terminals des angemeldeten
         # Benutzers, false = keine Ausgaben (schont die microSD)
@@ -3290,7 +3358,7 @@ class VoiceAssistant:
     Hauptschleife: Mikrofon -> Vosk -> WakeSession -> Befehle."""
 
     PRELOAD = [
-        "Moment", "Maximale Lautstärke", "Minimale Lautstärke",
+        "Moment", "Ich bin wieder wach", "Maximale Lautstärke", "Minimale Lautstärke",
         "Keine Änderungen bei den Sensoren", "Kein BLE-Observer erreichbar",
         "Keine Sensoren gefunden", "Der Wetterdienst ist nicht erreichbar",
         "Kein Sender gespeichert", "Lautstärke nicht lesbar",
@@ -3323,6 +3391,7 @@ class VoiceAssistant:
 
     # --- Aufbau --------------------------------------------------------
     def build(self):
+        self.sleep = SleepControl()
         self.hardware = AudioHardware(self.s.mic, self.s.sound_card,
                                       self.s.mixer_control,
                                       self.s.leds).detect()
@@ -3391,7 +3460,8 @@ class VoiceAssistant:
                            SkillCache(s.path(s.skills_cache)), s.base_dir,
                            stats=self.stats,
                            shellys=lambda: (self.observers.generation,
-                                            list(self.observers.shellys)))
+                                            list(self.observers.shellys)),
+                           sleep=self.sleep, settings=s)
         self.skills = SkillManager(ctx, s.path(s.skills_dir),
                                    s.path(s.skills_config))
         print("Lade Skills ...")
@@ -3486,6 +3556,25 @@ class VoiceAssistant:
         if self.session.tick():
             self._clear()
 
+    def _sleep_step(self):
+        """Schlaf-Modus: Mikrofon aus, Hintergrundarbeit läuft weiter."""
+        if not self.audio.paused:
+            self.session.end()
+            self.audio.pause()
+            self.feedback.idle()          # LEDs aus (rot bei Fehler)
+            print("schläft bis {} (Mikrofon aus)".format(
+                self.sleep.until_text()))
+        if not self.sleep.expired():
+            time.sleep(0.5)
+            return
+        self.sleep.clear()
+        self.audio.resume()
+        self._clear()
+        print("wieder wach")
+        self.tones.play("start")
+        self.speech.say("Ich bin wieder wach")
+        self._clear()
+
     @staticmethod
     def _terminate(signum, frame):
         """SIGTERM (kill, systemctl, Herunterfahren) wie Strg+C behandeln."""
@@ -3504,6 +3593,9 @@ class VoiceAssistant:
             print("Höre zu ... (Strg+C beendet)")
             while True:
                 self._maintenance()
+                if self.sleep.active():
+                    self._sleep_step()
+                    continue
                 self._listen_once()
         except KeyboardInterrupt:
             pass

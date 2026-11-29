@@ -45,6 +45,7 @@ Raspbian 10 (Buster, 32 Bit, Python 3.7).
 | `sensoren aktualisieren` / `sensoren suchen` | Observer neu abfragen / Netz durchsuchen |
 | `lauter`, `leiser`, `lautstärke eins … zehn`, `lautstärke` | Lautstärke |
 | `stopp` | beendet alles, was gerade läuft |
+| `schlafe [für] <n> minuten` (1–60), `schlafe` (10 min) | Mikrofon für die Zeit physisch aus; früher wecken nur per Neustart |
 | `wetter <ort> [morgen\|übermorgen]`, z. B. `wetter dessau morgen` | Wetter (Open-Meteo), immer mit Ort |
 | `radio <sender>`, `radio`, `radio aus` | Internetradio (radio.garden) |
 | `<wort> abspielen` | Audiodatei aus `audio/` oder von Wikimedia Commons |
