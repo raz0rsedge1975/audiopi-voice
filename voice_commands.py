@@ -44,14 +44,31 @@ class SpokenText:
 
     NUMBERS = ["zwei", "drei", "vier", "fünf", "sechs"]
 
-    @staticmethod
-    def normalize(name):
+    DIGIT_WORDS = ("null eins zwei drei vier fünf sechs sieben acht neun "
+                   "zehn elf zwölf dreizehn vierzehn fünfzehn sechzehn "
+                   "siebzehn achtzehn neunzehn zwanzig").split()
+
+    @classmethod
+    def digits_to_words(cls, text):
+        """Freistehende Zahlen als Wörter (Vosk kennt keine Ziffern):
+        "pavillon 1" -> "pavillon eins"; 0-20 als Wort, größere Zahlen
+        Ziffer für Ziffer ("21" -> "zwei eins"). "1live" bleibt."""
+        def word(m):
+            n = m.group(0)
+            if int(n) < len(cls.DIGIT_WORDS) and n == str(int(n)):
+                return cls.DIGIT_WORDS[int(n)]
+            return " ".join(cls.DIGIT_WORDS[int(d)] for d in n)
+        return re.sub(r"\b\d+\b", word, text)
+
+    @classmethod
+    def normalize(cls, name):
         """ "Halle (Saale)" -> "halle", "Bitterfeld-Wolfen" -> "bitterfeld
-        wolfen", "hund_bellt" -> "hund bellt"."""
+        wolfen", "hund_bellt" -> "hund bellt", "Pavillon 2" ->
+        "pavillon zwei"."""
         text = re.sub(r"\(.*?\)", " ", (name or "").lower())
         text = re.sub(r"[-_/]", " ", text)
         text = re.sub(r"[^\w\s]", " ", text)
-        return " ".join(text.split())
+        return " ".join(cls.digits_to_words(text).split())
 
     @staticmethod
     def strip_prefixes(text, prefixes):
