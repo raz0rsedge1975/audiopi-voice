@@ -11,8 +11,8 @@ Ohne "places" gilt die eingebaute Liste (große deutsche Städte + Umgebung
 Dessau). Koordinaten holt der Skill über die Open-Meteo-Geocoding-API und
 merkt sie in skills_cache.json.
 
-Befehle: "wetter", "wetter morgen", "wetter übermorgen",
-         "wetter <ort>", "wetter <ort> morgen", "wetter <ort> übermorgen"
+Befehle: "wetter <ort>", "wetter <ort> heute|morgen|übermorgen"
+         (immer mit Ort, sonst zu viele Fehlerkennungen)
 """
 import re
 from concurrent.futures import ThreadPoolExecutor
@@ -213,12 +213,6 @@ class WeatherSkill(Skill):  # noqa: F821
 
     def register(self, dispatcher):
         g = "wetter"
-        dispatcher.register("wetter", lambda: self.report(0), listed=False,
-                            group=g)
-        for word, day in self.DAYS.items():
-            dispatcher.register("wetter {}".format(word),
-                                lambda d=day: self.report(d), listed=False,
-                                group=g)
         verbose, dispatcher.verbose = dispatcher.verbose, False
         skipped = []
         for spoken, place in sorted(self.places.items()):
@@ -234,11 +228,11 @@ class WeatherSkill(Skill):  # noqa: F821
                     group=g)
         dispatcher.verbose = verbose
         dispatcher.describe_group(
-            g, "wetter [<ort>] [morgen|übermorgen], z. B. wetter berlin "
+            g, "wetter <ort> [morgen|übermorgen], z. B. wetter berlin "
                "morgen – {} Orte".format(len(self.places) - len(skipped)))
         if skipped:
             print("  weather: Vosk kennt diese Orte nicht: {}".format(
                 ", ".join(skipped)))
 
     def help_text(self):
-        return "Wetter: wetter, optional mit Ort und morgen oder übermorgen"
+        return "Wetter: wetter und Ort, optional morgen oder übermorgen"

@@ -293,9 +293,11 @@ class AudioInput:
     device_index/channels kommen aus AudioHardware.
     """
 
+    ECHO_TAIL = 0.1      # s, Nachhall von Ton/Ansage nach dem Leeren
+
     def __init__(self, device_index=None, channels=1, rate=16000,
                  chunk=4000):
-        self.chunk, self.channels = chunk, channels
+        self.chunk, self.channels, self.rate = chunk, channels, rate
         self.pa = pyaudio.PyAudio()
         self.stream = self.pa.open(
             format=pyaudio.paInt16, channels=channels, rate=rate, input=True,
@@ -308,9 +310,14 @@ class AudioInput:
         return data
 
     def flush(self):
+        """Gepuffertes Audio (z. B. Signalton, eigene Ansage) verwerfen,
+        dazu den Nachhall – sonst erkennt Vosk den Ton als Wort."""
         avail = self.stream.get_read_available()
         if avail:
             self.stream.read(avail, exception_on_overflow=False)
+        tail = int(self.rate * self.ECHO_TAIL)
+        if tail:
+            self.stream.read(tail, exception_on_overflow=False)
 
     def close(self):
         self.stream.stop_stream()
@@ -2414,33 +2421,13 @@ class CommandDispatcher:
         Anfang/Ende ignorieren – nur wenn genau ein Befehl übrig bleibt.
         """
         command = " ".join(command.split())
+        self.ambiguous = []
         if command in self.actions:
             return command
         phrase = self.keys.get(self._key(command))
         if phrase or not tolerant:
             return phrase
-        return self._tolerant(command) or self._complete(command)
-
-    def _complete(self, command):
-        """Fehlende Wörter ergänzen: Befehle, die alle gesprochenen Wörter
-        enthalten ("temperatur garage" -> "sensor garage temperatur").
-        Gewinner = wenigste Zusatzwörter; mehrdeutig -> self.ambiguous."""
-        self.ambiguous = []
-        words = set(command.split())
-        if not words:
-            return None
-        cands = [p for p in self.actions if words <= set(p.split())]
-        if not cands:
-            return None
-        extra = min(len(set(p.split())) - len(words) for p in cands)
-        best = sorted(p for p in cands
-                      if len(set(p.split())) - len(words) == extra)
-        if len(best) == 1 and (len(words) >= 2 or extra <= 1
-                               or len(cands) == 1):
-            print("  {} -> {} (ergänzt)".format(command, best[0]))
-            return best[0]
-        self.ambiguous = best
-        return None
+        return self._tolerant(command)
 
     @staticmethod
     def distinguish(phrases):
@@ -2508,28 +2495,60 @@ class CommandDispatcher:
     MAX_EXTRA = 2
 
     def _tolerant(self, command):
+        """Bis zu MAX_EXTRA Wörter am Rand weglassen und/oder fehlende
+        Wörter ergänzen ("wetter temperatur garage" -> "sensor garage
+        temperatur"). Es gewinnt die Deutung, die die meisten gesprochenen
+        Wörter nutzt, dann die mit den wenigsten ergänzten Wörtern.
+        Ergänzt wird nur ab zwei gesprochenen Wörtern.
+        Mehrdeutig -> self.ambiguous."""
+        self.ambiguous = []
         words = command.split()
-        found = set()
+        found = {}                   # phrase -> (genutzt, ergänzt)
         for front in range(self.MAX_EXTRA + 1):
             for back in range(self.MAX_EXTRA + 1):
-                if not front and not back:
-                    continue
                 part = words[front:len(words) - back]
-                if part:
-                    phrase = self.match(" ".join(part))
-                    if phrase:
-                        found.add(phrase)
-        if found:                    # die meisten Wörter genutzt gewinnt
-            best = max(len(p.split()) for p in found)
-            found = {p for p in found if len(p.split()) == best}
-        if len(found) == 1:
-            phrase = found.pop()
-            print("  {} -> {} (Füllwort ignoriert)".format(command, phrase))
-            return phrase
-        if found:
-            print("  {} mehrdeutig: {}".format(command, ", ".join(
-                sorted(found))))
+                if not part:
+                    continue
+                for phrase, added in self._readings(part):
+                    score = (len(part), -added)
+                    if score > found.get(phrase, (0, -99)):
+                        found[phrase] = score
+        if not found:
+            return None
+        top = max(found.values())
+        best = sorted(p for p, sc in found.items() if sc == top)
+        if len(best) == 1:
+            used, added = top[0], -top[1]
+            notes = []
+            if used < len(words):
+                n = len(words) - used
+                notes.append("ein Wort ignoriert" if n == 1 else
+                             "{} Wörter ignoriert".format(n))
+            if added:
+                notes.append("ergänzt")
+            print("  {} -> {} ({})".format(command, best[0],
+                                           ", ".join(notes)))
+            return best[0]
+        print("  {} mehrdeutig: {}".format(command, ", ".join(best[:5])
+                                           + (" …" if len(best) > 5 else "")))
+        self.ambiguous = best
         return None
+
+    def _readings(self, part):
+        """[(phrase, ergänzte wörter)] für eine Wortfolge: exakt, sonst die
+        Befehle mit den wenigsten Zusatzwörtern, die alle Wörter enthalten."""
+        phrase = self.keys.get(self._key(" ".join(part)))
+        if phrase:
+            return [(phrase, 0)]
+        words = set(part)
+        if len(words) < 2:
+            return []
+        cands = [(p, len(set(p.split())) - len(words))
+                 for p in self.actions if words <= set(p.split())]
+        if not cands:
+            return []
+        least = min(added for _, added in cands)
+        return [(p, added) for p, added in cands if added == least]
 
     def unambiguous(self, command):
         """Passt der Text auf einen Befehl, der nicht Teil eines längeren
@@ -2855,9 +2874,8 @@ class WakeSession:
     def handle_partial(self, partial):
         """Zwischenergebnis auswerten, ohne auf die Sprechpause zu warten.
 
-        Rückgabe: "flush" = Befehl ausgeführt (Mikro leeren + Reset),
-                  "reset" = Wake-Word erkannt (nur Recognizer zurücksetzen,
-                            damit der direkt folgende Befehl erhalten bleibt),
+        Rückgabe: "flush" = Befehl ausgeführt oder Wake-Word erkannt
+                            (Mikro inkl. Signalton leeren + Reset),
                   None    = nichts zu tun.
         """
         wake = self.dispatcher.wake_word
@@ -2881,7 +2899,7 @@ class WakeSession:
                 return None      # Satz läuft noch ("computer wetter ...")
             print("erkannt (sofort):", wake)
             self._open()
-            return "reset"
+            return "flush"           # Signalton nicht als Wort erkennen
         while words and words[0] == wake:
             words = words[1:]
         if words and self.dispatcher.unambiguous(" ".join(words)):
