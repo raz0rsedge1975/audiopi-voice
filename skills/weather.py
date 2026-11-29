@@ -177,14 +177,15 @@ class WeatherSkill(Skill):  # noqa: F821
         return r.json()
 
     def _day_text(self, daily, i, label):
-        n = self.ctx.number
+        n = self.ctx.text.number
         text = "{} {}, zwischen {} und {} Grad Celsius".format(
             label, WMO.get(daily["weather_code"][i], "wechselhaft"),
             n(daily["temperature_2m_min"][i]),
             n(daily["temperature_2m_max"][i]))
         rain = (daily.get("precipitation_probability_max") or [None] * 3)[i]
         if rain is not None:
-            text += ", Regenwahrscheinlichkeit {} Prozent".format(int(rain))
+            text += ", Regenwahrscheinlichkeit {}".format(
+                self.ctx.text.phrase(rain, "Prozent"))
         return text
 
     def report(self, day, place=None):
@@ -201,8 +202,9 @@ class WeatherSkill(Skill):  # noqa: F821
         parts = []
         if day == 0 and "current" in data:
             cur = data["current"]
-            parts.append("In {} ist es aktuell {} Grad Celsius und {}".format(
-                name, self.ctx.number(cur["temperature_2m"]),
+            parts.append("In {} ist es aktuell {} und {}".format(
+                name, self.ctx.text.phrase(cur["temperature_2m"],
+                                           "Grad Celsius"),
                 WMO.get(cur["weather_code"], "wechselhaft")))
         else:
             parts.append("Wetter für {}".format(name))

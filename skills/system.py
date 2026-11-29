@@ -162,27 +162,26 @@ class SelfReport:
 
     WARNING, IDENTITY, STATUS, DETAIL = range(4)
 
-    def __init__(self, values, stats, number, max_seconds=30,
+    def __init__(self, values, stats, text, max_seconds=30,
                  chars_per_second=13, warn_temp=70, warn_percent=90):
-        self.v, self.st, self.n = values, stats, number
+        """text: SpokenText (Zahlen/Einheiten grammatisch richtig)."""
+        self.v, self.st, self.t = values, stats, text
+        self.n = text.number
         self.budget = max_seconds * chars_per_second
         self.warn_temp, self.warn_percent = warn_temp, warn_percent
 
     # --- Bausteine -------------------------------------------------------
-    @staticmethod
-    def duration(seconds):
+    def duration(self, seconds):
+        """Dauer im Dativ für "seit …": "einem Tag", "3 Stunden"."""
         if seconds is None:
             return None
         minutes = int(seconds // 60)
         days, hours = minutes // 1440, (minutes % 1440) // 60
         if days:
-            return "{} {}".format(days, "Tag" if days == 1 else "Tagen")
+            return self.t.phrase(days, "Tag", "dat")
         if hours:
-            return "{} {}".format(hours, "Stunde" if hours == 1 else
-                                  "Stunden")
-        minutes = max(1, minutes)
-        return "{} {}".format(minutes, "Minute" if minutes == 1 else
-                              "Minuten")
+            return self.t.phrase(hours, "Stunde", "dat")
+        return self.t.phrase(max(1, minutes), "Minute", "dat")
 
     def warnings(self):
         v, w = self.v, []
@@ -197,14 +196,14 @@ class SelfReport:
             w.append("Der Prozessor wird gerade gedrosselt")
         temp = v.get("cpu_temp")
         if temp is not None and temp >= self.warn_temp:
-            w.append("Achtung: Prozessor sehr warm, {} Grad Celsius".format(
-                self.n(temp)))
+            w.append("Achtung: Prozessor sehr warm, {}".format(
+                self.t.phrase(temp, "Grad Celsius")))
         for key, label in (("memory", "Arbeitsspeicher"),
                            ("disk", "Speicherkarte")):
             data = v.get(key)
             if data and data["used_pct"] >= self.warn_percent:
-                w.append("Achtung: {} fast voll, {} Prozent".format(
-                    label, self.n(data["used_pct"])))
+                w.append("Achtung: {} fast voll, {}".format(
+                    label, self.t.phrase(data["used_pct"], "Prozent")))
         if self.st.get("status_message"):
             w.append(self.st["status_message"])
         return w
@@ -232,17 +231,19 @@ class SelfReport:
         if voice:
             parts.append(voice + ", ich höre mit Vosk")
         if st:
-            parts.append("Ich kenne {} Sensoren an {} BLE-Observern und "
-                         "habe {} Skills".format(st.get("sensors", 0),
-                                                 st.get("observers", 0),
-                                                 st.get("skills", 0)))
+            t = self.t
+            parts.append("Ich kenne {} an {} und habe {}".format(
+                t.phrase(st.get("sensors", 0), "Sensor", "akk"),
+                t.phrase(st.get("observers", 0), "BLE-Observer", "dat"),
+                t.phrase(st.get("skills", 0), "Skill", "akk")))
         return parts
 
     def status(self):
         v, out = self.v, []
         if v.get("cpu_temp") is not None:
-            out.append("Prozessor {} Grad, Last {} Prozent".format(
-                self.n(v["cpu_temp"]), self.n(v.get("cpu_load") or 0)))
+            out.append("Prozessor {}, Last {}".format(
+                self.t.phrase(v["cpu_temp"], "Grad"),
+                self.t.phrase(v.get("cpu_load") or 0, "Prozent")))
         mem = []
         if v.get("memory"):
             mem.append("Arbeitsspeicher {}".format(
@@ -259,7 +260,8 @@ class SelfReport:
                 text += " mit {}".format(" ".join(
                     re.sub(r"[^\w\s]", " ", wifi["ssid"]).split()))
             if wifi.get("quality") is not None:
-                text += ", Signal {} Prozent".format(self.n(wifi["quality"]))
+                text += ", Signal {}".format(
+                    self.t.phrase(wifi["quality"], "Prozent"))
             out.append(text)
         elif v.get("ip"):
             out.append("Netzwerk verbunden")
@@ -331,7 +333,7 @@ class SelfReport:
                 ", ".join(v["throttled"]["now"]) or "nein",
                 ", ".join(v["throttled"]["since_boot"]) or "nein")
                 if v.get("throttled") else None),
-            ("Laufzeit", "System {}, Programm {}".format(
+            ("Laufzeit", "System seit {}, Programm seit {}".format(
                 self.duration(v.get("uptime")),
                 self.duration(st.get("uptime")))),
             ("Programm", "{} Sensoren, {} Observer, {} Skills, {} Befehle, "
@@ -355,7 +357,7 @@ class SystemSkill(Skill):  # noqa: F821  (Skill stellt der SkillManager)
     def _report(self):
         c = self.config
         return SelfReport(self.probe.collect(), self.ctx.stats(),
-                          self.ctx.text.number,
+                          self.ctx.text,
                           max_seconds=c.get("max_seconds", 30),
                           chars_per_second=c.get("chars_per_second", 13),
                           warn_temp=c.get("warn_temp", 70),

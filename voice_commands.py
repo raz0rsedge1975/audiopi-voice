@@ -2,6 +2,7 @@
 import audioop
 import array
 import atexit
+import decimal
 import hashlib
 import importlib.util
 import ipaddress
@@ -70,11 +71,105 @@ class SpokenText:
                 return candidate
         return None
 
+    # Einheit/Hauptwort -> (Genus, Einzahl, Mehrzahl, Mehrzahl im Dativ)
+    UNITS = {
+        "Grad Celsius": ("m", "Grad Celsius", "Grad Celsius", "Grad Celsius"),
+        "Grad": ("m", "Grad", "Grad", "Grad"),
+        "Prozent": ("n", "Prozent", "Prozent", "Prozent"),
+        "Lux": ("n", "Lux", "Lux", "Lux"),
+        "Hektopascal": ("n", "Hektopascal", "Hektopascal", "Hektopascal"),
+        "Volt": ("n", "Volt", "Volt", "Volt"),
+        "Dezibel": ("n", "Dezibel", "Dezibel", "Dezibel"),
+        "Punkt": ("m", "Punkt", "Punkte", "Punkten"),
+        "Partikel pro Million": ("n", "Partikel pro Million",
+                                 "Partikel pro Million",
+                                 "Partikeln pro Million"),
+        "Mikrogramm pro Kubikmeter": ("n", "Mikrogramm pro Kubikmeter",
+                                      "Mikrogramm pro Kubikmeter",
+                                      "Mikrogramm pro Kubikmeter"),
+        "Sekunde": ("f", "Sekunde", "Sekunden", "Sekunden"),
+        "Minute": ("f", "Minute", "Minuten", "Minuten"),
+        "Stunde": ("f", "Stunde", "Stunden", "Stunden"),
+        "Tag": ("m", "Tag", "Tage", "Tagen"),
+        "Uhr": ("n", "Uhr", "Uhr", "Uhr"),          # "ein Uhr"
+        "Sensor": ("m", "Sensor", "Sensoren", "Sensoren"),
+        "BLE-Observer": ("m", "BLE-Observer", "BLE-Observer",
+                         "BLE-Observern"),
+        "Skill": ("m", "Skill", "Skills", "Skills"),
+        "Gateway": ("n", "Gateway", "Gateways", "Gateways"),
+        "Befehl": ("m", "Befehl", "Befehle", "Befehlen"),
+        "Ort": ("m", "Ort", "Orte", "Orten"),
+        "Sender": ("m", "Sender", "Sender", "Sendern"),
+    }
+    ARTICLE = {
+        ("m", "nom"): "ein", ("n", "nom"): "ein", ("f", "nom"): "eine",
+        ("m", "akk"): "einen", ("n", "akk"): "ein", ("f", "akk"): "eine",
+        ("m", "dat"): "einem", ("n", "dat"): "einem", ("f", "dat"): "einer",
+    }
+
+    @classmethod
+    def _unit_info(cls, unit):
+        """Eintrag zu einer Einheit – egal ob Ein- oder Mehrzahl genannt."""
+        if unit in cls.UNITS:
+            return cls.UNITS[unit]
+        return next((info for info in cls.UNITS.values() if unit in info[1:]),
+                    None)
+
     @staticmethod
-    def number(value):
-        """Zahl sprechbar: -2.4 -> "minus 2"."""
-        n = int(round(value))
-        return "minus {}".format(-n) if n < 0 else str(n)
+    def rounded(value, decimals=0):
+        """Kaufmännisch runden (2,5 -> 3; Python round() gäbe 2)."""
+        step = decimal.Decimal(1).scaleb(-decimals)
+        result = decimal.Decimal(str(value)).quantize(
+            step, rounding=decimal.ROUND_HALF_UP)
+        if result == result.to_integral_value():         # 1,0 -> 1
+            result = result.quantize(decimal.Decimal(1))
+        return result if result != 0 else abs(result)    # kein "minus 0"
+
+    @classmethod
+    def number(cls, value, decimals=0):
+        """Zahl sprechbar: -2.4 -> "minus 2", 21.45 (1 Stelle) -> "21 Komma 5"."""
+        n = cls.rounded(value, decimals)
+        text = "{:f}".format(abs(n)).replace(".", " Komma ")
+        return "minus {}".format(text) if n < 0 else text
+
+    @classmethod
+    def quantity(cls, value, unit, case="nom", decimals=0):
+        """(Zahlwort, Einheit) grammatisch passend:
+        1 Grad -> ("ein", "Grad Celsius"), 1 Punkte -> ("ein", "Punkt"),
+        seit 1 Tag (case="dat") -> ("einem", "Tag"), 3 Tage dat -> "Tagen".
+        case: "nom", "akk" oder "dat"."""
+        n = cls.rounded(value, decimals)
+        info = cls._unit_info(unit) if unit else None
+        if abs(n) == 1 and unit:                       # ohne Einheit: "eins"
+            genus = info[0] if info else "n"
+            word = cls.ARTICLE[(genus, case)]
+            return ("minus " + word if n < 0 else word,
+                    info[1] if info else unit)
+        if info:
+            unit = info[3] if case == "dat" else info[2]
+        return cls.number(value, decimals), unit
+
+    @classmethod
+    def phrase(cls, value, unit, case="nom", decimals=0):
+        """Wie quantity(), aber als Text: "ein Grad Celsius"."""
+        return " ".join(p for p in cls.quantity(value, unit, case, decimals)
+                        if p)
+
+
+class SpeechLexicon:
+    """Aussprache-Korrekturen – wirkt nur auf die Sprachausgabe, nicht auf
+    die Befehle. Einträge ganze Wörter, Groß-/Kleinschreibung beachtet:
+    {"BLE": "B L E", "WLAN": "W-LAN"} (in config.json: "pronunciation")."""
+
+    def __init__(self, entries=None):
+        self.rules = [(re.compile(r"(?<!\w){}(?!\w)".format(re.escape(k))), v)
+                      for k, v in sorted((entries or {}).items(),
+                                         key=lambda e: -len(e[0]))]
+
+    def apply(self, text):
+        for pattern, replacement in self.rules:
+            text = pattern.sub(replacement, text)
+        return text
 
 
 class AudioHardware:
@@ -391,9 +486,11 @@ class SpeechOutput:
     def __init__(self, voice="de", speed=150, device="default"):
         self.voice, self.speed, self.device = voice, str(speed), device
         self.spoken_count = 0          # zählt Ansagen (für den Ende-Ton)
+        self.lexicon = SpeechLexicon()
 
     def say(self, text):
         self.spoken_count += 1
+        text = self.lexicon.apply(text)
         tts = subprocess.Popen(
             ["espeak-ng", "-v", self.voice, "-s", self.speed,
              "--stdin", "--stdout"],
@@ -411,6 +508,9 @@ class SpeechOutput:
 
     def preload(self, texts, low=False):
         pass
+
+    def set_lexicon(self, lexicon):
+        self.lexicon = lexicon
 
     def stop(self):
         return None
@@ -451,6 +551,7 @@ class PiperSpeech:
         self.spoken_count = 0            # zählt Ansagen (für den Ende-Ton)
         self.play_proc = None            # laufendes aplay
         self.abort = False
+        self.lexicon = SpeechLexicon()
         self.queue = queue.Queue()
         self.proc = None
         self._start()
@@ -524,8 +625,13 @@ class PiperSpeech:
             pass
 
     # --- Ausgabe -------------------------------------------------------
+    def set_lexicon(self, lexicon):
+        self.lexicon = lexicon
+        if self.fallback:
+            self.fallback.set_lexicon(lexicon)
+
     def split(self, text):
-        text = " ".join(text.split())
+        text = " ".join(self.lexicon.apply(text).split())
         return [p for p in self.SENTENCE.split(text) if p]
 
     def _play(self, path):
@@ -592,7 +698,8 @@ class PiperSpeech:
         """Ansage aus Teilen, z. B. ["Garage: Temperatur", "5", "Grad
         Celsius"]: feste Teile kommen aus dem Cache, nur Fehlendes wird
         berechnet; alles wird als eine Datei abgespielt."""
-        parts = [" ".join(p.split()) for p in parts if p and p.strip()]
+        parts = [" ".join(self.lexicon.apply(p).split())
+                 for p in parts if p and p.strip()]
         if not parts:
             return
         self.spoken_count += 1
@@ -1011,7 +1118,8 @@ class VolumeControl:
 
     def announce(self):
         try:
-            self.speech.say("Lautstärke {} Prozent".format(self.get()))
+            self.speech.say("Lautstärke {}".format(
+                SpokenText.phrase(self.get(), "Prozent")))
         except (OSError, subprocess.CalledProcessError, ValueError):
             self.speech.say("Lautstärke nicht lesbar")
 
@@ -2080,15 +2188,16 @@ class SensorAnnouncer:
             self.speech.say("{}: {} hat noch keinen Wert"
                             .format(location.capitalize(), measure))
             return
-        parts = [self._prefix(location, measure), self._format(value),
-                 self._unit(location_key, measure_key)]
+        number, unit = SpokenText.quantity(
+            value, self._unit(location_key, measure_key))
+        parts = [self._prefix(location, measure), number, unit]
         if self.parts:
             self.speech.say_parts(parts)
         else:
             self.speech.say(" ".join(p for p in parts if p))
         if age is not None and age > self.max_age:
-            parts = ["Achtung, der Wert ist älter als",
-                     str(int(age // 60)), "Minuten"]
+            parts = ["Achtung, der Wert ist älter als"] + list(
+                SpokenText.quantity(age // 60, "Minute"))
             if self.parts:
                 self.speech.say_parts(parts)
             else:
@@ -2120,7 +2229,9 @@ class SensorAnnouncer:
     def preload_texts(self):
         """Feste Bausteine: Anfänge aller Sensoren + alle Einheiten."""
         texts = [self._prefix(l, m) for l, m, _ in self.spoken.values()]
-        texts += sorted(set(self.catalog.UNITS.values()))
+        units = set(self.catalog.UNITS.values())
+        units |= {SpokenText.quantity(1, u)[1] for u in units}   # Einzahl
+        texts += sorted(u for u in units if u)
         texts += ["Achtung, der Wert ist älter als", "Minuten",
                   self.list_text()]
         return texts
@@ -2129,7 +2240,8 @@ class SensorAnnouncer:
     def preload_numbers():
         """Häufige Messwerte: -30..110 und Luftdruck 950..1060."""
         numbers = list(range(-30, 111)) + list(range(950, 1061))
-        return [SpokenText.number(n) for n in numbers]
+        return [SpokenText.number(n) for n in numbers] + ["ein",
+                                                          "minus ein"]
 
     def _unit(self, location, measure):
         """Einheit: obj_id-Messgröße > Name im Shelly > gesprochenes Wort."""
@@ -2870,6 +2982,8 @@ class Settings:
         "volume_step": 10,         # % pro lauter/leiser
         "volume_min": 10,          # % untere Grenze
         "priority_commands": ["stopp", "stop"],   # greifen überall im Satz
+        # Aussprache-Korrekturen nur für die Sprachausgabe (nach Gehör)
+        "pronunciation": {"BLE": "B L E", "WLAN": "W-LAN"},
         # Hardware: "auto" = automatisch erkennen
         "mic": "auto",             # oder Teil des Gerätenamens, z. B. "USB"
         "sound_card": "auto",      # oder z. B. "seeed2micvoicec"
@@ -2985,6 +3099,7 @@ class VoiceAssistant:
         self.speech = SpeechFactory.create(
             s.path(s.piper_binary), s.path(s.voice),
             cache_dir=s.path(s.tts_cache))
+        self.speech.set_lexicon(SpeechLexicon(s.pronunciation))
         self.tones = ToneFeedback()
 
     def _build_recognition(self):
