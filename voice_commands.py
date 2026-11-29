@@ -485,6 +485,17 @@ class FreeTranscriber:
         return json.loads(rec.FinalResult()).get("text", "")
 
 
+class Paced(str):
+    """Ansage-Baustein, der langsamer gesprochen wird (z. B. Messwerte).
+    Verhält sich sonst wie ein normaler Text."""
+
+
+def keep_pace(original, text):
+    """Text nach einer Umwandlung wieder als Paced markieren, falls das
+    Original langsam gesprochen werden sollte."""
+    return Paced(text) if isinstance(original, Paced) else text
+
+
 class SpeechOutput:
     """Spricht Antworten über den Speaker (offline, espeak-ng).
 
@@ -497,7 +508,9 @@ class SpeechOutput:
         self.spoken_count = 0          # zählt Ansagen (für den Ende-Ton)
         self.lexicon = SpeechLexicon()
 
-    def say(self, text):
+    def say(self, text, echo=True):
+        if echo:
+            print("  sagt:", text)
         self.spoken_count += 1
         text = self.lexicon.apply(text)
         tts = subprocess.Popen(
@@ -525,6 +538,78 @@ class SpeechOutput:
         return None
 
 
+class PiperProcess:
+    """Ein laufender Piper-Prozess mit festem Sprechtempo.
+
+    rate: --length_scale (1.0 = normal, größer = langsamer)
+    lazy: erst beim ersten Text starten und nach idle_stop Sekunden ohne
+          Arbeit wieder beenden (spart RAM, z. B. für den Zahlen-Prozess)
+    """
+
+    def __init__(self, binary, model, outdir, rate=1.0, lazy=False,
+                 idle_stop=60):
+        self.binary, self.model, self.rate = binary, model, rate
+        self.outdir, self.lazy, self.idle_stop = outdir, lazy, idle_stop
+        os.makedirs(outdir, exist_ok=True)
+        self.proc = None
+        self.used = time.time()
+        if not lazy:
+            self.start()
+
+    def start(self):
+        cmd = [self.binary, "--model", self.model,
+               "--output_dir", self.outdir]
+        if self.rate != 1.0:
+            cmd += ["--length_scale", str(self.rate)]
+        self.proc = subprocess.Popen(
+            cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, universal_newlines=True, bufsize=1)
+
+    def running(self):
+        return self.proc is not None and self.proc.poll() is None
+
+    def stop(self):
+        if not self.proc:
+            return
+        if self.proc.poll() is None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+        for pipe in (self.proc.stdin, self.proc.stdout):
+            try:
+                pipe.close()
+            except OSError:
+                pass
+        self.proc = None
+
+    def restart(self):
+        self.stop()
+        if not self.lazy:
+            self.start()
+
+    def send(self, sentence):
+        if not self.running():
+            self.start()
+        self.used = time.time()
+        self.proc.stdin.write(sentence + "\n")
+        self.proc.stdin.flush()
+
+    def receive(self):
+        """Pfad der nächsten fertigen WAV."""
+        path = self.proc.stdout.readline().strip()
+        self.used = time.time()
+        if not path:
+            raise RuntimeError("Piper hat keine Datei geliefert")
+        return path
+
+    def stop_if_idle(self):
+        if self.lazy and self.running() and \
+                time.time() - self.used > self.idle_stop:
+            self.stop()
+
+
 class PiperSpeech:
     """Neuronale Sprachausgabe mit dem Piper-Binary als Dauerprozess.
 
@@ -542,10 +627,13 @@ class PiperSpeech:
     """
 
     SENTENCE = re.compile(r"(?<=[.!?])\s+")
+    GAP = 0.08                       # s zwischen normalen Bausteinen
 
     def __init__(self, binary, model, device="default", fallback=None,
-                 cache_dir=None, cache_mb=100, idle_after=30):
+                 cache_dir=None, cache_mb=100, idle_after=30,
+                 number_rate=1.2, number_gap=0.25):
         self.binary, self.model = binary, model
+        self.number_rate, self.number_gap = number_rate, number_gap
         self.device, self.fallback = device, fallback
         self.voice = os.path.basename(model)
         self.outdir = tempfile.mkdtemp(prefix="piper-")
@@ -562,54 +650,39 @@ class PiperSpeech:
         self.abort = False
         self.lexicon = SpeechLexicon()
         self.queue = queue.Queue()
-        self.proc = None
-        self._start()
+        self.normal = PiperProcess(binary, model,
+                                   os.path.join(self.outdir, "normal"))
+        self.slow = PiperProcess(binary, model,
+                                 os.path.join(self.outdir, "slow"),
+                                 rate=number_rate, lazy=True)
         self._prune()
         threading.Thread(target=self._preloader, daemon=True).start()
 
-    # --- Piper-Prozess -------------------------------------------------
-    def _start(self):
-        self.proc = subprocess.Popen(
-            [self.binary, "--model", self.model, "--output_dir", self.outdir],
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL, universal_newlines=True, bufsize=1)
-
-    def _stop(self):
-        if not self.proc:
-            return
-        if self.proc.poll() is None:
-            self.proc.terminate()
-            try:
-                self.proc.wait(timeout=3)
-            except subprocess.TimeoutExpired:
-                self.proc.kill()
-        for pipe in (self.proc.stdin, self.proc.stdout):
-            try:
-                pipe.close()
-            except OSError:
-                pass
+    # --- Piper-Prozesse ------------------------------------------------
+    def _proc(self, sentence):
+        return self.slow if isinstance(sentence, Paced) else self.normal
 
     def _restart(self):
         print("Piper ausgefallen, starte neu ...")
-        self._stop()
-        self._start()
+        self.normal.restart()
+        self.slow.restart()
 
     def _send(self, sentence):
-        self.proc.stdin.write(sentence + "\n")
-        self.proc.stdin.flush()
+        self._proc(sentence).send(sentence)
 
     def _receive(self, sentence):
-        """Pfad der nächsten fertigen WAV lesen und in den Cache legen."""
-        path = self.proc.stdout.readline().strip()
-        if not path:
-            raise RuntimeError("Piper hat keine Datei geliefert")
+        """Nächste fertige WAV des passenden Prozesses in den Cache legen."""
+        path = self._proc(sentence).receive()
         target = self._cache_path(sentence)
         shutil.move(path, target)
         return target
 
     # --- Cache ---------------------------------------------------------
     def _cache_path(self, sentence):
-        key = hashlib.sha1("{}|{}".format(self.voice, sentence)
+        voice = self.voice
+        if isinstance(sentence, Paced):
+            voice = "{}@{}".format(voice, self.number_rate)
+        key = hashlib.sha1("{}|{}".format(voice, sentence)
                            .encode("utf-8")).hexdigest()
         return os.path.join(self.cache_dir, key + ".wav")
 
@@ -640,8 +713,10 @@ class PiperSpeech:
             self.fallback.set_lexicon(lexicon)
 
     def split(self, text):
-        text = " ".join(self.lexicon.apply(text).split())
-        return [p for p in self.SENTENCE.split(text) if p]
+        clean = " ".join(self.lexicon.apply(text).split())
+        if isinstance(text, Paced):          # Baustein nicht zerlegen
+            return [Paced(clean)] if clean else []
+        return [p for p in self.SENTENCE.split(clean) if p]
 
     def _play(self, path):
         if self.abort:
@@ -664,6 +739,7 @@ class PiperSpeech:
         sentences = self.split(text)
         if not sentences:
             return
+        print("  sagt:", text)
         self.spoken_count += 1
         self.pending += 1
         self.abort = False
@@ -676,7 +752,7 @@ class PiperSpeech:
 
     # --- Ansage aus Teilen (Bausteine aus dem Cache) --------------------
     @staticmethod
-    def _trim(samples, rate, threshold=400, margin=0.02):
+    def _trim(samples, rate, threshold=400, margin=0.05):
         """Stille am Anfang/Ende abschneiden (mit kleinem Rand)."""
         n = len(samples)
         start = next((i for i in range(n) if abs(samples[i]) > threshold), 0)
@@ -685,10 +761,11 @@ class PiperSpeech:
         pad = int(rate * margin)
         return samples[max(0, start - pad):min(n, end + 1 + pad)]
 
-    def _join(self, paths, gap=0.08):
-        """WAV-Bausteine getrimmt mit kurzer Pause zu einer Datei."""
+    def _join(self, paths, gaps):
+        """WAV-Bausteine getrimmt mit Pausen (gaps[i] vor Baustein i) zu
+        einer Datei."""
         out, params = array.array("h"), None
-        for path in paths:
+        for path, gap in zip(paths, gaps):
             with wave.open(path, "rb") as w:
                 params = params or w.getparams()
                 samples = array.array("h", w.readframes(w.getnframes()))
@@ -707,10 +784,11 @@ class PiperSpeech:
         """Ansage aus Teilen, z. B. ["Garage: Temperatur", "5", "Grad
         Celsius"]: feste Teile kommen aus dem Cache, nur Fehlendes wird
         berechnet; alles wird als eine Datei abgespielt."""
-        parts = [" ".join(self.lexicon.apply(p).split())
+        parts = [keep_pace(p, " ".join(self.lexicon.apply(p).split()))
                  for p in parts if p and p.strip()]
         if not parts:
             return
+        print("  sagt:", " | ".join(parts))
         self.spoken_count += 1
         self.pending += 1
         self.abort = False
@@ -725,12 +803,15 @@ class PiperSpeech:
                         self._send(p)
                     for p in todo:
                         self._receive(p)
-                    self._play(self._join([self._cached(p) for p in parts]))
+                    gaps = [self.number_gap if isinstance(p, Paced)
+                            else self.GAP for p in parts]
+                    self._play(self._join([self._cached(p) for p in parts],
+                                          gaps))
                 except (OSError, RuntimeError, ValueError, wave.Error,
                         EOFError):
                     self._restart()
                     if self.fallback:
-                        self.fallback.say(" ".join(parts))
+                        self.fallback.say(" ".join(parts), echo=False)
         finally:
             self.pending -= 1
             self.last_say = time.time()
@@ -756,7 +837,7 @@ class PiperSpeech:
                 else:
                     print("Piper nicht verfügbar, nutze Fallback")
                     if self.fallback:
-                        self.fallback.say(" ".join(sentences))
+                        self.fallback.say(" ".join(sentences), echo=False)
 
     # --- Vorladen ------------------------------------------------------
     def preload(self, texts, low=False):
@@ -786,6 +867,11 @@ class PiperSpeech:
                 return self.queue.get(timeout=0.5)
             except queue.Empty:
                 pass
+            if self.lock.acquire(False):         # Zahlen-Prozess beenden,
+                try:                             # wenn länger unbenutzt
+                    self.slow.stop_if_idle()
+                finally:
+                    self.lock.release()
 
     def _preloader(self):
         done = 0
@@ -810,7 +896,8 @@ class PiperSpeech:
 
     def close(self):
         self.queue.put(None)
-        self._stop()
+        self.normal.stop()
+        self.slow.stop()
         shutil.rmtree(self.outdir, ignore_errors=True)
 
 
@@ -818,7 +905,8 @@ class SpeechFactory:
     """Wählt Piper als Standard, espeak-ng (R2D2) als Fallback."""
 
     @staticmethod
-    def create(binary, model, device="default", cache_dir=None):
+    def create(binary, model, device="default", cache_dir=None,
+               number_rate=1.2, number_gap=0.25):
         fallback = SpeechOutput(device=device)
         missing = [f for f in (binary, model, model + ".json")
                    if not os.path.isfile(f)]
@@ -828,7 +916,8 @@ class SpeechFactory:
             return fallback
         print("Sprachausgabe: Piper ({})".format(os.path.basename(model)))
         return PiperSpeech(binary, model, device, fallback,
-                           cache_dir=cache_dir)
+                           cache_dir=cache_dir, number_rate=number_rate,
+                           number_gap=number_gap)
 
 
 class ToneFeedback:
@@ -2150,8 +2239,15 @@ class SensorAnnouncer:
 
     GROUP = "sensor"
 
-    def __init__(self, locations, catalog, speech, max_age=1800, parts=True):
+    # Vorberechnete Messwerte je Einheit (sonst -30..110)
+    RANGES = {"Grad Celsius": range(-30, 51), "Prozent": range(0, 101),
+              "Hektopascal": range(950, 1061)}
+    DEFAULT_RANGE = range(-30, 111)
+
+    def __init__(self, locations, catalog, speech, max_age=1800, parts=True,
+                 number_pause=True):
         self.locations, self.catalog = locations, catalog
+        self.number_pause = number_pause
         self.speech, self.max_age = speech, max_age
         self.parts = parts and hasattr(speech, "say_parts")
         self.spoken = {}   # (ort, messgröße) -> (ort, wort, einheiten-key)
@@ -2197,20 +2293,29 @@ class SensorAnnouncer:
             self.speech.say("{}: {} hat noch keinen Wert"
                             .format(location.capitalize(), measure))
             return
-        number, unit = SpokenText.quantity(
-            value, self._unit(location_key, measure_key))
-        parts = [self._prefix(location, measure), number, unit]
+        parts = [self._prefix(location, measure),
+                 self.value_text(value, self._unit(location_key, measure_key))]
         if self.parts:
             self.speech.say_parts(parts)
         else:
             self.speech.say(" ".join(p for p in parts if p))
         if age is not None and age > self.max_age:
-            parts = ["Achtung, der Wert ist älter als"] + list(
-                SpokenText.quantity(age // 60, "Minute"))
+            parts = ["Achtung, der Wert ist älter als",
+                     self.value_text(age // 60, "Minute")]
             if self.parts:
                 self.speech.say_parts(parts)
             else:
                 self.speech.say(" ".join(parts))
+
+    def value_text(self, value, unit):
+        """Zahl + Einheit als ein langsam gesprochener Baustein:
+        "3, Grad Celsius" (Komma = kurze Pause nach der Zahl)."""
+        number, unit = SpokenText.quantity(value, unit)
+        if not unit:
+            return Paced(number)
+        sep = ", " if self.number_pause and abs(
+            SpokenText.rounded(value)) != 1 else " "
+        return Paced("{}{}{}".format(number, sep, unit))
 
     @staticmethod
     def _prefix(location, measure):
@@ -2238,19 +2343,25 @@ class SensorAnnouncer:
     def preload_texts(self):
         """Feste Bausteine: Anfänge aller Sensoren + alle Einheiten."""
         texts = [self._prefix(l, m) for l, m, _ in self.spoken.values()]
-        units = set(self.catalog.UNITS.values())
-        units |= {SpokenText.quantity(1, u)[1] for u in units}   # Einzahl
-        texts += sorted(u for u in units if u)
-        texts += ["Achtung, der Wert ist älter als", "Minuten",
-                  self.list_text()]
+        texts += ["Achtung, der Wert ist älter als", self.list_text()]
         return texts
 
-    @staticmethod
-    def preload_numbers():
-        """Häufige Messwerte: -30..110 und Luftdruck 950..1060."""
-        numbers = list(range(-30, 111)) + list(range(950, 1061))
-        return [SpokenText.number(n) for n in numbers] + ["ein",
-                                                          "minus ein"]
+    def preload_numbers(self):
+        """Messwerte + Einheit für die Einheiten der vorhandenen Sensoren
+        (Bereich je Einheit, siehe RANGES), dazu Altersangaben."""
+        units = set()
+        for loc, measures in self.locations.items():
+            for meas in measures:
+                try:
+                    units.add(self._unit(loc, meas))
+                except (KeyError, IndexError):
+                    pass
+        texts = []
+        for unit in sorted(u for u in units if u):
+            for n in self.RANGES.get(unit, self.DEFAULT_RANGE):
+                texts.append(self.value_text(n, unit))
+        texts += [self.value_text(n, "Minute") for n in range(30, 121)]
+        return texts
 
     def _unit(self, location, measure):
         """Einheit: obj_id-Messgröße > Name im Shelly > gesprochenes Wort."""
@@ -3036,6 +3147,9 @@ class Settings:
         "volume_step": 10,         # % pro lauter/leiser
         "volume_min": 10,          # % untere Grenze
         "priority_commands": ["stopp", "stop"],   # greifen überall im Satz
+        "speech_pause": 0.25,      # s Pause vor einem Messwert
+        "number_pause": True,      # kurze Pause nach der Zahl ("3, Grad")
+        "number_rate": 1.2,        # Messwerte langsamer (1.0 = normal)
         "ready_text": "Initialisierung abgeschlossen, ich bin empfangsbereit.",
         # Als Dienst: true = Ausgaben auf den Terminals des angemeldeten
         # Benutzers, false = keine Ausgaben (schont die microSD)
@@ -3175,7 +3289,8 @@ class VoiceAssistant:
         s = self.s
         self.speech = SpeechFactory.create(
             s.path(s.piper_binary), s.path(s.voice),
-            cache_dir=s.path(s.tts_cache))
+            cache_dir=s.path(s.tts_cache), number_rate=s.number_rate,
+            number_gap=s.speech_pause)
         self.speech.set_lexicon(SpeechLexicon(s.pronunciation))
         self.tones = ToneFeedback()
 
@@ -3199,7 +3314,8 @@ class VoiceAssistant:
         self.inventory = SensorInventory(self.observers, self.catalog)
         print("BTHome-Sensoren:")
         locations, _ = self.inventory.parse(results)
-        self.announcer = SensorAnnouncer(locations, self.catalog, self.speech)
+        self.announcer = SensorAnnouncer(locations, self.catalog, self.speech,
+                                         number_pause=s.number_pause)
         print("Prüfe Befehle gegen den Wortschatz ...")
         self.announcer.register(self.dispatcher)
         self._results = results

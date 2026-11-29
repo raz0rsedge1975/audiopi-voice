@@ -27,8 +27,10 @@ Raspbian 10 (Buster, 32 Bit, Python 3.7).
 - **BTHome-Sensoren** (eigene ESP32/BME280/Metriful usw.), automatisch
   gefunden über alle Shellys im Netz, die BTHome-Geräte angelernt haben.
 - **Selbstheilung**: kein Netz → rote LED, Neuversuch jede Minute.
-- **Sprach-Cache**: feste Ansagen, Sensor-Bausteine und Zahlen werden
-  vorberechnet.
+- **Sprach-Cache**: feste Ansagen, Sensor-Bausteine und Messwerte werden
+  vorberechnet. Messwerte („3, Grad Celsius“) werden mit kurzer Pause davor
+  und etwas langsamer gesprochen (`speech_pause`, `number_pause`,
+  `number_rate`).
 - **Hardware-Erkennung**: Mikrofon, Lautstärkeregler und LEDs automatisch.
 
 ## Befehle (Auswahl)
