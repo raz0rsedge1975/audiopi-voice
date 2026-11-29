@@ -63,6 +63,10 @@ SupplementaryGroups=$GROUPS
 # Absturz -> Neustart; ein normales "stop" bleibt gestoppt
 Restart=on-failure
 RestartSec=10
+# Keine Ausgaben ins Journal/Syslog (microSD schonen); mit "debug": true
+# in config.json schreibt das Programm direkt auf die Terminals des Benutzers
+StandardOutput=null
+StandardError=null
 # Sauber beenden (mpv, LEDs, Piper) wie mit Strg+C
 KillSignal=SIGINT
 TimeoutStopSec=15
@@ -80,7 +84,8 @@ cat <<EOF
 
 Installiert und gestartet. Bedienung:
   sudo systemctl stop|start|restart|status $SERVICE
-  journalctl -u $SERVICE -f           # Ausgaben live
+  Ausgaben: in config.json "debug": true, dann restart -> erscheinen
+            auf deinem Terminal (tty/SSH), sobald du angemeldet bist
   sudo systemctl disable $SERVICE     # Autostart aus (zusammen mit stop)
   sudo $APP_DIR/tools/install-service.sh --uninstall   # ganz entfernen
 EOF

@@ -9,6 +9,11 @@ und ist über Skills erweiterbar.
 Entwickelt auf einem Raspberry Pi mit ReSpeaker/seeed 2-Mic HAT unter
 Raspbian 10 (Buster, 32 Bit, Python 3.7).
 
+> **Erster Start dauert:** Vosk-Modell laden, Piper starten, Netz nach
+> Shellys durchsuchen und den Sprach-Cache aufbauen braucht auf einem kleinen
+> Pi eine Weile. Fertig ist er, wenn er „Initialisierung abgeschlossen, ich
+> bin empfangsbereit“ sagt. Spätere Starts gehen deutlich schneller.
+
 ## Funktionen
 
 - **Zweistufige Erkennung** wie bei Alexa: „computer“ → Signalton, blaue LED,
@@ -108,11 +113,17 @@ automatisch ermittelt.
 
 ```bash
 sudo systemctl stop|start|restart|status audiopi-voice
-journalctl -u audiopi-voice -f                 # Ausgaben live ansehen
 sudo systemctl stop audiopi-voice && sudo systemctl disable audiopi-voice
                                                # nicht mehr laufen lassen
 sudo ./tools/install-service.sh --uninstall   # Dienst ganz entfernen
 ```
+
+**Ausgaben:** Als Dienst schreibt das Programm nichts ins Journal oder
+Syslog (schont die microSD). Zum Mitlesen in `config.json` `"debug": true`
+setzen und `sudo systemctl restart audiopi-voice` – die Ausgaben erscheinen
+dann auf jedem Terminal (tty oder SSH), an dem der Dienst-Benutzer
+angemeldet ist, nach einer neuen Anmeldung innerhalb von 5 s. Von Hand
+gestartet gibt es die Ausgaben immer direkt im Terminal.
 
 Bei einem Absturz startet der Dienst nach 10 s neu. Eine zweite Instanz
 (z. B. von Hand gestartet, während der Dienst läuft) beendet sich sofort mit

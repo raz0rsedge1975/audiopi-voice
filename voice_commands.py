@@ -11,6 +11,7 @@ import itertools
 import json
 import math
 import os
+import pwd
 import queue
 import re
 import shutil
@@ -3017,6 +3018,10 @@ class Settings:
         "volume_step": 10,         # % pro lauter/leiser
         "volume_min": 10,          # % untere Grenze
         "priority_commands": ["stopp", "stop"],   # greifen überall im Satz
+        "ready_text": "Initialisierung abgeschlossen, ich bin empfangsbereit.",
+        # Als Dienst: true = Ausgaben auf den Terminals des angemeldeten
+        # Benutzers, false = keine Ausgaben (schont die microSD)
+        "debug": False,
         # Aussprache-Korrekturen nur für die Sprachausgabe (nach Gehör)
         "pronunciation": {"BLE": "B L E", "WLAN": "W-LAN"},
         # Hardware: "auto" = automatisch erkennen
@@ -3084,7 +3089,7 @@ class VoiceAssistant:
     Hauptschleife: Mikrofon -> Vosk -> WakeSession -> Befehle."""
 
     PRELOAD = [
-        "Bereit", "Moment", "Maximale Lautstärke", "Minimale Lautstärke",
+        "Moment", "Maximale Lautstärke", "Minimale Lautstärke",
         "Keine Änderungen bei den Sensoren", "Kein BLE-Observer erreichbar",
         "Keine Sensoren gefunden", "Der Wetterdienst ist nicht erreichbar",
         "Kein Sender gespeichert", "Lautstärke nicht lesbar",
@@ -3220,7 +3225,7 @@ class VoiceAssistant:
         self.feedback.idle()          # LED je nach Systemzustand
 
     def _preload(self):
-        self.speech.preload(self.PRELOAD
+        self.speech.preload([self.s.ready_text] + self.PRELOAD
                             + [self.help.text(), self.skills.text()]
                             + self.announcer.preload_texts())
         self.speech.preload(self.announcer.preload_numbers(), low=True)
@@ -3290,7 +3295,7 @@ class VoiceAssistant:
             self.audio = AudioInput(device_index=index, channels=channels)
             self._new_recognizer()
             self.refresher.start()
-            self.speech.say("Bereit")
+            self.speech.say(self.s.ready_text)
             print("Höre zu ... (Strg+C beendet)")
             while True:
                 self._maintenance()
@@ -3315,8 +3320,117 @@ class VoiceAssistant:
                     print("Fehler beim Beenden: {}".format(e))
 
 
+class ServiceConsole:
+    """Ausgabe, wenn das Programm als systemd-Dienst läuft.
+
+    Nichts geht ins Journal. Mit debug=true werden alle Zeilen auf die
+    Terminals geschrieben, an denen der Benutzer gerade angemeldet ist
+    (tty1, SSH); die Liste wird alle paar Sekunden über `who` erneuert.
+    Mit debug=false wird alles verworfen. Bis die Konfiguration gelesen ist,
+    werden Ausgaben zwischengespeichert."""
+
+    REFRESH = 5.0
+    encoding = "utf-8"
+    errors = "replace"
+
+    def __init__(self):
+        self.user = pwd.getpwuid(os.getuid()).pw_name
+        self.lock = threading.RLock()
+        self.mode = "buffer"          # buffer | mirror | off
+        self.buffer = []
+        self.ttys = {}                # Pfad -> Dateideskriptor
+        self.checked = 0.0
+
+    @staticmethod
+    def is_service():
+        return bool(os.environ.get("INVOCATION_ID")) and \
+            not sys.stdout.isatty()
+
+    def install(self):
+        sys.stdout = sys.stderr = self
+        return self
+
+    def configure(self, debug):
+        with self.lock:
+            self.mode = "mirror" if debug else "off"
+            pending, self.buffer = self.buffer, []
+        if debug:
+            self.write("".join(pending))
+
+    def write(self, text):
+        if not text:
+            return 0
+        with self.lock:
+            if self.mode == "buffer":
+                self.buffer.append(text)
+            elif self.mode == "mirror":
+                self._refresh()
+                data = text.encode("utf-8", "replace")
+                for path, fd in list(self.ttys.items()):
+                    try:
+                        os.write(fd, data)
+                    except OSError:
+                        self._drop(path)
+        return len(text)
+
+    def _sessions(self):
+        try:
+            out = subprocess.run(["who"], stdout=subprocess.PIPE,
+                                 stderr=subprocess.DEVNULL, timeout=2,
+                                 universal_newlines=True).stdout
+        except (OSError, subprocess.SubprocessError):
+            return set()
+        paths = set()
+        for line in out.splitlines():
+            fields = line.split()
+            if len(fields) >= 2 and fields[0] == self.user:
+                path = "/dev/" + fields[1]
+                if os.access(path, os.W_OK):
+                    paths.add(path)
+        return paths
+
+    def _refresh(self):
+        now = time.monotonic()
+        if now - self.checked < self.REFRESH:
+            return
+        self.checked = now
+        wanted = self._sessions()
+        for path in set(self.ttys) - wanted:
+            self._drop(path)
+        for path in wanted - set(self.ttys):
+            try:
+                self.ttys[path] = os.open(
+                    path, os.O_WRONLY | os.O_NOCTTY | os.O_NONBLOCK)
+            except OSError:
+                pass
+
+    def _drop(self, path):
+        fd = self.ttys.pop(path, None)
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+    def flush(self):
+        pass
+
+    def isatty(self):
+        return False
+
+    def close(self):
+        with self.lock:
+            for path in list(self.ttys):
+                self._drop(path)
+
+
 def main():
-    VoiceAssistant(Settings()).run()
+    console = ServiceConsole().install() if ServiceConsole.is_service() \
+        else None
+    settings = Settings()
+    if console:
+        console.configure(bool(settings.debug))
+    VoiceAssistant(settings).run()
 
 
 if __name__ == "__main__":
