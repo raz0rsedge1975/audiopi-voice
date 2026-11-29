@@ -539,22 +539,18 @@ class SpeechOutput:
 
 
 class PiperProcess:
-    """Ein laufender Piper-Prozess mit festem Sprechtempo.
+    """Der eine laufende Piper-Prozess (RAM-schonend: nie zwei zugleich).
 
-    rate: --length_scale (1.0 = normal, größer = langsamer)
-    lazy: erst beim ersten Text starten und nach idle_stop Sekunden ohne
-          Arbeit wieder beenden (spart RAM, z. B. für den Zahlen-Prozess)
+    rate: --length_scale (1.0 = normal, größer = langsamer). Piper kennt
+          das Tempo nur beim Start, ein Wechsel startet den Prozess neu.
     """
 
-    def __init__(self, binary, model, outdir, rate=1.0, lazy=False,
-                 idle_stop=60):
+    def __init__(self, binary, model, outdir, rate=1.0):
         self.binary, self.model, self.rate = binary, model, rate
-        self.outdir, self.lazy, self.idle_stop = outdir, lazy, idle_stop
+        self.outdir = outdir
         os.makedirs(outdir, exist_ok=True)
         self.proc = None
-        self.used = time.time()
-        if not lazy:
-            self.start()
+        self.start()
 
     def start(self):
         cmd = [self.binary, "--model", self.model,
@@ -564,9 +560,6 @@ class PiperProcess:
         self.proc = subprocess.Popen(
             cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL, universal_newlines=True, bufsize=1)
-
-    def running(self):
-        return self.proc is not None and self.proc.poll() is None
 
     def stop(self):
         if not self.proc:
@@ -586,28 +579,27 @@ class PiperProcess:
 
     def restart(self):
         self.stop()
-        if not self.lazy:
-            self.start()
+        self.start()
+
+    def set_rate(self, rate):
+        """Tempo wechseln (Neustart, nur wenn nötig)."""
+        if rate == self.rate and self.proc and self.proc.poll() is None:
+            return
+        self.rate = rate
+        self.restart()
 
     def send(self, sentence):
-        if not self.running():
+        if not self.proc or self.proc.poll() is not None:
             self.start()
-        self.used = time.time()
         self.proc.stdin.write(sentence + "\n")
         self.proc.stdin.flush()
 
     def receive(self):
         """Pfad der nächsten fertigen WAV."""
         path = self.proc.stdout.readline().strip()
-        self.used = time.time()
         if not path:
             raise RuntimeError("Piper hat keine Datei geliefert")
         return path
-
-    def stop_if_idle(self):
-        if self.lazy and self.running() and \
-                time.time() - self.used > self.idle_stop:
-            self.stop()
 
 
 class PiperSpeech:
@@ -650,30 +642,44 @@ class PiperSpeech:
         self.abort = False
         self.lexicon = SpeechLexicon()
         self.queue = queue.Queue()
-        self.normal = PiperProcess(binary, model,
-                                   os.path.join(self.outdir, "normal"))
-        self.slow = PiperProcess(binary, model,
-                                 os.path.join(self.outdir, "slow"),
-                                 rate=number_rate, lazy=True)
+        self.paced_queue = queue.Queue()  # Messwerte, langsam, in Ruhephasen
+        self.live_count = 0
+        self.piper = PiperProcess(binary, model,
+                                  os.path.join(self.outdir, "out"))
         self._prune()
         threading.Thread(target=self._preloader, daemon=True).start()
 
-    # --- Piper-Prozesse ------------------------------------------------
-    def _proc(self, sentence):
-        return self.slow if isinstance(sentence, Paced) else self.normal
-
+    # --- Piper-Prozess -------------------------------------------------
     def _restart(self):
         print("Piper ausgefallen, starte neu ...")
-        self.normal.restart()
-        self.slow.restart()
+        self.piper.restart()
+
+    def _live(self):
+        """Echte Ansage: immer im normalen Tempo (kein Warten auf einen
+        Neustart, außer der Vorlader rechnet gerade Messwerte)."""
+        self.piper.set_rate(1.0)
+
+    def _cacheable(self, sentence):
+        """Langsame Bausteine nur cachen, wenn sie langsam berechnet
+        wurden; sonst einmalig normal sprechen und später nachrechnen."""
+        if not isinstance(sentence, Paced):
+            return self.piper.rate == 1.0
+        return self.piper.rate == self.number_rate
 
     def _send(self, sentence):
-        self._proc(sentence).send(sentence)
+        self.piper.send(str(sentence))
 
     def _receive(self, sentence):
-        """Nächste fertige WAV des passenden Prozesses in den Cache legen."""
-        path = self._proc(sentence).receive()
-        target = self._cache_path(sentence)
+        """Nächste fertige WAV in den Cache legen (bzw. als Einmal-Datei,
+        wenn ein Messwert gerade nur im normalen Tempo berechnet wurde)."""
+        path = self.piper.receive()
+        if self._cacheable(sentence):
+            target = self._cache_path(sentence)
+        else:
+            self.live_count += 1
+            target = os.path.join(self.outdir, "live-{}.wav".format(
+                self.live_count % 8))
+            self.paced_queue.put(sentence)      # später langsam nachrechnen
         shutil.move(path, target)
         return target
 
@@ -795,18 +801,17 @@ class PiperSpeech:
         try:
             with self.lock:
                 try:
-                    todo = []
-                    for p in parts:
-                        if p not in todo and not self._cached(p):
-                            todo.append(p)
+                    paths = {p: self._cached(p) for p in parts}
+                    todo = [p for p in paths if not paths[p]]
+                    if todo:
+                        self._live()
                     for p in todo:
                         self._send(p)
                     for p in todo:
-                        self._receive(p)
+                        paths[p] = self._receive(p)
                     gaps = [self.number_gap if isinstance(p, Paced)
                             else self.GAP for p in parts]
-                    self._play(self._join([self._cached(p) for p in parts],
-                                          gaps))
+                    self._play(self._join([paths[p] for p in parts], gaps))
                 except (OSError, RuntimeError, ValueError, wave.Error,
                         EOFError):
                     self._restart()
@@ -823,6 +828,8 @@ class PiperSpeech:
                 for s in sentences:              # ungecachte, ohne Doppelte
                     if s not in todo and not self._cached(s):
                         todo.append(s)
+                if todo:
+                    self._live()
                 for sentence in todo:            # alles an Piper geben ...
                     self._send(sentence)
                 for sentence in sentences:       # ... und abspielen, sobald
@@ -849,29 +856,30 @@ class PiperSpeech:
         target = self.low_queue if low else self.queue
         for text in texts:
             for sentence in self.split(text):
-                target.put(sentence)
+                if isinstance(sentence, Paced):   # gebündelt, langsam
+                    self.paced_queue.put(sentence)
+                else:
+                    target.put(sentence)
 
     def _next(self):
-        """Nächster Vorlade-Satz: normale Queue zuerst, dann Ruhephasen."""
+        """Nächster Vorlade-Satz: normale Queue zuerst, in Ruhephasen dann
+        die übrigen; Messwerte am Stück (nur ein Tempowechsel)."""
         while True:
-            try:
-                return self.queue.get_nowait()
-            except queue.Empty:
-                pass
-            if time.time() - self.last_say >= self.idle_after:
+            idle = time.time() - self.last_say >= self.idle_after
+            order = [self.queue]
+            if idle:
+                order = ([self.paced_queue, self.queue, self.low_queue]
+                         if self.piper.rate != 1.0 else
+                         [self.queue, self.low_queue, self.paced_queue])
+            for q in order:
                 try:
-                    return self.low_queue.get_nowait()
+                    return q.get_nowait()
                 except queue.Empty:
                     pass
             try:
                 return self.queue.get(timeout=0.5)
             except queue.Empty:
                 pass
-            if self.lock.acquire(False):         # Zahlen-Prozess beenden,
-                try:                             # wenn länger unbenutzt
-                    self.slow.stop_if_idle()
-                finally:
-                    self.lock.release()
 
     def _preloader(self):
         done = 0
@@ -885,19 +893,23 @@ class PiperSpeech:
                 if self._cached(sentence):
                     continue
                 try:
+                    self.piper.set_rate(self.number_rate if isinstance(
+                        sentence, Paced) else 1.0)
                     self._send(sentence)
                     self._receive(sentence)
                     done += 1
                 except (OSError, RuntimeError, ValueError):
                     self._restart()
-            if self.queue.empty() and self.low_queue.empty() and done:
+                if self.piper.rate != 1.0 and self.paced_queue.empty():
+                    self.piper.set_rate(1.0)     # Messwerte fertig
+            if self.queue.empty() and self.low_queue.empty() and \
+                    self.paced_queue.empty() and done:
                 print("Sprach-Cache: {} Sätze vorberechnet".format(done))
                 done = 0
 
     def close(self):
         self.queue.put(None)
-        self.normal.stop()
-        self.slow.stop()
+        self.piper.stop()
         shutil.rmtree(self.outdir, ignore_errors=True)
 
 
