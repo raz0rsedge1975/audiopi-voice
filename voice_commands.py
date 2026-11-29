@@ -3327,7 +3327,7 @@ class VoiceAssistant:
         print("BTHome-Sensoren:")
         locations, _ = self.inventory.parse(results)
         self.announcer = SensorAnnouncer(locations, self.catalog, self.speech,
-                                         number_pause=s.number_pause)
+                                         number_pause=self.s.number_pause)
         print("Prüfe Befehle gegen den Wortschatz ...")
         self.announcer.register(self.dispatcher)
         self._results = results
