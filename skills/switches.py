@@ -1,5 +1,7 @@
 """Skill: schaltbare Shelly-Komponenten (Gen2/Gen3/Pro).
 
+Befehle: "schalter listen" / "liste schalter" (mit aktuellem Zustand)
+
 Stufe 1: Erkennung. Beim Start (und nach jeder neuen Netzsuche, z. B.
 "sensoren suchen") werden alle Shellys nach switch:N und light:N gefragt
 und als Liste mit Sprechnamen ausgegeben. Geschaltet wird noch nichts.
@@ -138,6 +140,33 @@ class SwitchInventory:
             c.spoken = spoken
 
 
+class SwitchStates:
+    """Aktuelle Zustände live abfragen – ein Shelly.GetStatus pro Gerät,
+    alle parallel."""
+
+    def __init__(self, timeout=3):
+        self.timeout = timeout
+
+    def _status(self, host):
+        try:
+            return ShellyRpc(host, self.timeout).call("Shelly.GetStatus")
+        except (requests.RequestException, ValueError):
+            return None
+
+    def fetch(self, comps):
+        """{(device_id, key): True/False/"offline"/None}; None = Zustand
+        unbekannt, "offline" = Shelly nicht erreichbar."""
+        hosts = sorted({c.host for c in comps})
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            status = dict(zip(hosts, pool.map(self._status, hosts)))
+        result = {}
+        for c in comps:
+            answer = status.get(c.host)
+            result[(c.device_id, c.key)] = "offline" if answer is None \
+                else (answer.get(c.key) or {}).get("output")
+        return result
+
+
 class SwitchCache:
     """Letzte bekannte Schalterliste (falls das Netz beim Start fehlt)."""
 
@@ -166,6 +195,8 @@ class SwitchCache:
 class SwitchSkill(Skill):
     name = "switches"
     title = "Schalter"
+    NONE = "Keine Schalter gefunden"
+    NOTICE_AFTER = 2.0               # s, danach "Moment"
 
     def setup(self):
         self.inventory = SwitchInventory(self.ctx.text,
@@ -173,6 +204,8 @@ class SwitchSkill(Skill):
         self.cache = SwitchCache(self.ctx.path(
             self.config.get("cache", "switches_cache.json")))
         self.dispatcher = None
+        self.states = SwitchStates(self.config.get("state_timeout", 3))
+        self.ctx.speech.preload([self.NONE])
         self.lock = threading.Lock()
         self.busy = False
         self.generation, shellys = self.ctx.shellys()
@@ -209,7 +242,34 @@ class SwitchSkill(Skill):
     # --- Skill-Schnittstelle -------------------------------------------
     def register(self, dispatcher):
         self.dispatcher = dispatcher
+        dispatcher.register_list("schalter", self.announce_list)
         self.report()
+
+    def _fetch_states(self, comps):
+        """Zustände holen; dauert es länger, kommt ein "Moment"."""
+        result = {}
+        t = threading.Thread(
+            target=lambda: result.update(self.states.fetch(comps)),
+            daemon=True)
+        t.start()
+        t.join(self.NOTICE_AFTER)
+        if t.is_alive():
+            self.ctx.speech.say("Moment")
+            t.join()
+        return result
+
+    def announce_list(self):
+        with self.lock:
+            comps = list(self.comps)
+        if not comps:
+            self.ctx.speech.say(self.NONE)
+            return
+        states = self._fetch_states(comps)
+        words = {True: "an", False: "aus", "offline": "nicht erreichbar"}
+        items = ["{} {}".format(c.spoken, words.get(
+            states.get((c.device_id, c.key)), "unbekannt")) for c in comps]
+        self.ctx.speech.say("{}: {}.".format(
+            self.ctx.text.phrase(len(comps), "Schalter"), ", ".join(items)))
 
     def poll(self):
         """Nach einer neuen Netzsuche die Liste im Hintergrund erneuern."""
@@ -235,5 +295,4 @@ class SwitchSkill(Skill):
         threading.Thread(target=worker, daemon=True).start()
 
     def help_text(self):
-        return "Schalter: {} gefunden (Schalten folgt)".format(
-            len(self.comps))
+        return "Schalter: schalter listen"

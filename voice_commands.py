@@ -2598,7 +2598,11 @@ class CommandDispatcher:
         return next((w for w in text.split() if w in self.free), None)
 
     def register_list(self, name, func, listed=True):
-        """Einheitliches Muster für Listen: "<name> listen"."""
+        """Einheitliches Muster für Listen: "<name> listen", dazu versteckt
+        "liste <name>" (für Vosk ein anderes Wort als "listen")."""
+        verbose, self.verbose = self.verbose, False
+        self.register("liste {}".format(name), func, listed=False)
+        self.verbose = verbose
         return self.register("{} listen".format(name), func, listed=listed)
 
     def describe_group(self, group, pattern):
