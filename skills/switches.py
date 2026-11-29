@@ -195,6 +195,7 @@ class SwitchCache:
 class SwitchSkill(Skill):
     name = "switches"
     title = "Schalter"
+    devices = True                   # Liste direkt nach den Sensoren
     NONE = "Keine Schalter gefunden"
     NOTICE_AFTER = 2.0               # s, danach "Moment"
 
@@ -215,16 +216,18 @@ class SwitchSkill(Skill):
             self.cache.save(self.comps)
         else:
             self.comps, self.from_cache = self.cache.load(), True
+        self.report()
 
     # --- Ausgabe -------------------------------------------------------
     def _missing_words(self, spoken):
-        voc = getattr(self.dispatcher, "vocabulary", None)
+        voc = self.ctx.vocabulary
         if not voc:
             return []
         return [w for w in spoken.split() if voc.adapt(w)[0] is None]
 
     def report(self):
-        print("Schalter{}:".format(" (aus Cache)" if self.from_cache else ""))
+        print("Shelly-Schalter{}:".format(
+            " (aus Cache)" if self.from_cache else ""))
         for c in self.comps:
             label = c.name or c.device_name or "-"
             line = "  {:<24} <- {:<8} {} ({}, {}) {}".format(
@@ -243,7 +246,6 @@ class SwitchSkill(Skill):
     def register(self, dispatcher):
         self.dispatcher = dispatcher
         dispatcher.register_list("schalter", self.announce_list)
-        self.report()
 
     def _fetch_states(self, comps):
         """Zustände holen; dauert es länger, kommt ein "Moment"."""

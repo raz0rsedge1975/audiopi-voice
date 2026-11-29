@@ -1505,6 +1505,7 @@ class SkillContext:
     def __init__(self, speech, tones, volume, player, cache, base_dir,
                  stats=None, shellys=None, sleep=None, settings=None):
         self.sleep, self.settings = sleep, settings
+        self.vocabulary = None          # Wortschatz (für Namensprüfungen)
         self.speech, self.tones, self.volume = speech, tones, volume
         self.player, self.cache, self.base_dir = player, cache, base_dir
         self._stats = stats
@@ -1547,6 +1548,7 @@ class Skill:
 
     name = "skill"
     title = None
+    devices = False     # True: liefert Geräte -> zuerst laden, Liste vorab
 
     def __init__(self, ctx, config):
         self.ctx, self.config = ctx, config
@@ -1606,37 +1608,55 @@ class SkillManager:
                 and obj is not Skill]
 
     def load(self):
+        """Geräte-Skills (devices=True) zuerst – ihre Gerätelisten stehen
+        damit direkt hinter den Sensoren –, danach "Lade Skills ..." und
+        alle übrigen."""
+        classes = self._collect()
+        first = [c for c in classes if getattr(c, "devices", False)]
+        rest = [c for c in classes if c not in first]
+        started = [cls.name for cls in first if self._start(cls, quiet=True)]
+        print("Lade Skills ...")
+        for name in started:
+            print("Skill geladen: {}".format(name))
+        for cls in rest:
+            self._start(cls)
+
+    def _collect(self):
+        """Skill-Klassen aller Dateien in skills/ (alphabetisch)."""
         if not os.path.isdir(self.skills_dir):
             print("Kein Skill-Ordner {}".format(self.skills_dir))
-            return
+            return []
+        classes = []
         for fname in sorted(os.listdir(self.skills_dir)):
             if not fname.endswith(".py") or fname.startswith("_"):
                 continue
             path = os.path.join(self.skills_dir, fname)
             try:
-                classes = self._load_module(path)
+                classes.extend(self._load_module(path))
             except Exception as e:
                 reason = self._reason(e)
                 print("Skill-Datei {} fehlerhaft: {}".format(fname, reason))
                 self.failed.append((os.path.splitext(fname)[0], reason))
-                continue
-            for cls in classes:
-                cfg = self.config.get(cls.name, {})
-                if cfg.get("enabled", True) is False:
-                    print("Skill {} deaktiviert".format(cls.name))
-                    self.disabled.append(cls.name)
-                    continue
-                try:
-                    skill = cls(self.ctx, cfg)
-                    skill.setup()
-                except Exception as e:
-                    reason = self._reason(e)
-                    print("Skill {} nicht gestartet: {}".format(cls.name,
-                                                               reason))
-                    self.failed.append((cls.name, reason))
-                    continue
-                self.skills.append(skill)
-                print("Skill geladen: {}".format(cls.name))
+        return classes
+
+    def _start(self, cls, quiet=False):
+        cfg = self.config.get(cls.name, {})
+        if cfg.get("enabled", True) is False:
+            print("Skill {} deaktiviert".format(cls.name))
+            self.disabled.append(cls.name)
+            return False
+        try:
+            skill = cls(self.ctx, cfg)
+            skill.setup()
+        except Exception as e:
+            reason = self._reason(e)
+            print("Skill {} nicht gestartet: {}".format(cls.name, reason))
+            self.failed.append((cls.name, reason))
+            return False
+        self.skills.append(skill)
+        if not quiet:
+            print("Skill geladen: {}".format(cls.name))
+        return True
 
     @staticmethod
     def _reason(error):
@@ -3462,9 +3482,9 @@ class VoiceAssistant:
                            shellys=lambda: (self.observers.generation,
                                             list(self.observers.shellys)),
                            sleep=self.sleep, settings=s)
+        ctx.vocabulary = self.dispatcher.vocabulary
         self.skills = SkillManager(ctx, s.path(s.skills_dir),
                                    s.path(s.skills_config))
-        print("Lade Skills ...")
         self.skills.load()
         self.skills.register(self.dispatcher)
         self.stopper.register("Skills", self.skills.stop)
