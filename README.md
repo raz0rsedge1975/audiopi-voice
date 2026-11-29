@@ -122,8 +122,11 @@ sudo ./tools/install-service.sh --uninstall   # Dienst ganz entfernen
 
 **Ausgaben:** Als Dienst schreibt das Programm nichts ins Journal oder
 Syslog (schont die microSD). Mit `"debug": true` (Standard) erscheinen die
-Ausgaben auf jedem Terminal (tty oder SSH), an dem der Dienst-Benutzer
-angemeldet ist, nach einer neuen Anmeldung innerhalb von 5 s. Mit
+Ausgaben auf **einem** Terminal: der zuerst angemeldeten Sitzung des
+Dienst-Benutzers (tty oder SSH), innerhalb von 5 s nach der Anmeldung.
+Weitere Terminals bleiben frei zum Arbeiten; wird das Log-Terminal
+geschlossen, übernimmt die nächstälteste Sitzung. Also: erst ein Fenster
+als Log öffnen, dann eines zum Arbeiten. Mit
 `"debug": false` in `config.json` und `sudo systemctl restart
 audiopi-voice` gibt es gar keine Ausgaben. Von Hand gestartet gibt es die
 Ausgaben immer direkt im Terminal.

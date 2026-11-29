@@ -3476,9 +3476,11 @@ class VoiceAssistant:
 class ServiceConsole:
     """Ausgabe, wenn das Programm als systemd-Dienst läuft.
 
-    Nichts geht ins Journal. Mit debug=true werden alle Zeilen auf die
-    Terminals geschrieben, an denen der Benutzer gerade angemeldet ist
-    (tty1, SSH); die Liste wird alle paar Sekunden über `who` erneuert.
+    Nichts geht ins Journal. Mit debug=true werden alle Zeilen auf EIN
+    Terminal geschrieben: die zuerst angemeldete Sitzung des Benutzers
+    (tty1 oder SSH, laut `who`). Weitere Terminals bleiben frei zum Tippen;
+    meldet sich das Log-Terminal ab, übernimmt die nächstälteste Sitzung
+    (Prüfung alle paar Sekunden).
     Mit debug=false wird alles verworfen. Bis die Konfiguration gelesen ist,
     werden Ausgaben zwischengespeichert."""
 
@@ -3533,14 +3535,17 @@ class ServiceConsole:
                                  universal_newlines=True).stdout
         except (OSError, subprocess.SubprocessError):
             return set()
-        paths = set()
-        for line in out.splitlines():
+        sessions = []
+        for order, line in enumerate(out.splitlines()):
             fields = line.split()
             if len(fields) >= 2 and fields[0] == self.user:
                 path = "/dev/" + fields[1]
                 if os.access(path, os.W_OK):
-                    paths.add(path)
-        return paths
+                    login = " ".join(fields[2:4])   # "2026-11-29 18:00"
+                    sessions.append((login, order, path))
+        if not sessions:
+            return set()
+        return {min(sessions)[2]}          # nur die älteste Sitzung
 
     def _refresh(self):
         now = time.monotonic()
