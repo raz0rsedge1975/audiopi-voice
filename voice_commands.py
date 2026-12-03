@@ -168,6 +168,11 @@ class SpokenText:
         "Befehl": ("m", "Befehl", "Befehle", "Befehlen"),
         "Ort": ("m", "Ort", "Orte", "Orten"),
         "Sender": ("m", "Sender", "Sender", "Sendern"),
+        "Schalter": ("m", "Schalter", "Schalter", "Schaltern"),
+        "Watt": ("n", "Watt", "Watt", "Watt"),
+        "Wattstunde": ("f", "Wattstunde", "Wattstunden", "Wattstunden"),
+        "Kilowattstunde": ("f", "Kilowattstunde", "Kilowattstunden",
+                           "Kilowattstunden"),
     }
     ARTICLE = {
         ("m", "nom"): "ein", ("n", "nom"): "ein", ("f", "nom"): "eine",

@@ -57,6 +57,7 @@ Raspbian 10 (Buster, 32 Bit, Python 3.7).
 | `liste schalter`, `liste schalter an\|aus` | Shelly-Schalter mit Zustand bzw. nur die an/aus |
 | `<schalter> an\|aus\|umschalten` | schaltet nach Sicherheitsrückfrage („Zum Einschalten sag: ja einschalten“), Zustand vorher und nachher wird angesagt |
 | `<schalter> status` | Zustand ansagen |
+| `<schalter> leistung`, `<schalter> verbrauch` | aktuelle Leistung in Watt bzw. Verbrauch heute (nur Schalter mit Strommessung, z. B. Mini 1PM G3) |
 | `schalter suchen` | Netz neu durchsuchen, neue/weggefallene Schalter ansagen |
 | `wie spät ist es`, `welcher tag ist heute` | Uhrzeit, Datum |
 | `timer [für] <n> minuten` (1–60), `timer status`, `timer abbrechen` | Timer; klingelt bis `stopp` (max. 60 s) |

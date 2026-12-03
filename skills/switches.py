@@ -9,6 +9,9 @@ Befehle:
   "<name> aus|ausschalten"                     ausschalten
   "<name> umschalten"                          Gegenteil
   "<name> status"                              nur Zustand ansagen
+  "<name> leistung"                            aktuelle Leistung (Watt)
+  "<name> verbrauch"                           Verbrauch heute (kWh)
+  (leistung/verbrauch nur bei Schaltern mit Strommessung, z. B. 1PM)
 
 Schalten: Zustand live lesen und ansagen, Rückfrage ("Zum Einschalten
 sag: ja einschalten"), nur die exakte Antwort schaltet; danach Zustand
@@ -87,11 +90,13 @@ class SwitchComponent:
     KINDS = ("switch", "light")
 
     def __init__(self, device_id, host, device_name, model, key, name,
-                 state=None, spoken=None):
+                 state=None, spoken=None, metering=False, energy=None):
         self.device_id, self.host = device_id, host
         self.device_name, self.model = device_name, model
         self.key, self.name, self.state = key, name, state
         self.spoken = spoken
+        self.metering = metering         # misst Leistung (apower)
+        self.energy = energy             # Zählerstand Wh (letzte Abfrage)
 
     @property
     def uid(self):
@@ -112,13 +117,15 @@ class SwitchComponent:
     def to_dict(self):
         return {"device_id": self.device_id, "host": self.host,
                 "device_name": self.device_name, "model": self.model,
-                "key": self.key, "name": self.name, "spoken": self.spoken}
+                "key": self.key, "name": self.name, "spoken": self.spoken,
+                "metering": self.metering}
 
     @classmethod
     def from_dict(cls, d):
         return cls(d["device_id"], d["host"], d.get("device_name"),
                    d.get("model", "?"), d["key"], d.get("name"),
-                   spoken=d.get("spoken"))
+                   spoken=d.get("spoken"),
+                   metering=bool(d.get("metering")))
 
     def state_text(self):
         return {True: "an", False: "aus"}.get(self.state, "?")
@@ -146,10 +153,12 @@ class SwitchInventory:
             if key.split(":")[0] not in SwitchComponent.KINDS or \
                     ":" not in key:
                 continue
-            state = (status.get(key) or {}).get("output")
+            st = status.get(key) or {}
             comps.append(SwitchComponent(
                 shelly["id"], shelly["host"], device, shelly["model"], key,
-                (config[key] or {}).get("name"), state))
+                (config[key] or {}).get("name"), st.get("output"),
+                metering="apower" in st,
+                energy=(st.get("aenergy") or {}).get("total")))
         return comps
 
     def collect(self, shellys):
@@ -436,6 +445,56 @@ class SwitchReading:
         return cls(True, status.get("output"), status.get("errors"))
 
 
+class EnergyMeter:
+    """Leistung live und Verbrauch "heute": Der Shelly zählt nur die
+    Gesamtenergie seit seinem Start (aenergy.total, Wh). Der erste
+    Zählerstand eines Tages wird je Schalter gemerkt (Hintergrund-Abgleich
+    alle paar Minuten, also kurz nach Mitternacht); "heute" ist die
+    Differenz dazu. Springt der Zähler zurück (Shelly neu gestartet), wird
+    ab 0 weitergezählt."""
+
+    def __init__(self, cache, skill_name, timeout=5):
+        self.cache, self.skill_name, self.timeout = cache, skill_name, timeout
+        self.bases = (cache.get(skill_name, "energy_base") if cache
+                      else None) or {}
+
+    @staticmethod
+    def today():
+        return time.strftime("%Y-%m-%d")
+
+    def note(self, comps):
+        """Zählerstände aus einer Abfrage merken (Hauptthread)."""
+        changed = False
+        for c in comps:
+            if not c.metering or c.energy is None:
+                continue
+            base = self.bases.get(c.uid)
+            if base is None or base.get("day") != self.today():
+                self.bases[c.uid] = {"day": self.today(), "wh": c.energy,
+                                     "since": time.time()}
+                changed = True
+            elif c.energy < base.get("wh", 0):
+                base.update(wh=0.0)              # Shelly neu gestartet
+                changed = True
+        if changed and self.cache:
+            self.cache.set(self.skill_name, "energy_base", self.bases)
+
+    def read(self, comp):
+        """(watt, zählerstand_wh) live; Ausnahme bei Fehler."""
+        status = comp.rpc(self.timeout).status(comp.kind, comp.number)
+        return status.get("apower"), (status.get("aenergy") or {}).get(
+            "total")
+
+    def used_today(self, comp, total):
+        """(wh, seit_zeitpunkt) oder (None, None)."""
+        if total is None:
+            return None, None
+        comp.energy = total
+        self.note([comp])
+        base = self.bases.get(comp.uid) or {}
+        return max(0.0, total - base.get("wh", total)), base.get("since")
+
+
 class SwitchControl:
     """Ein Schaltvorgang: Sperrliste prüfen, Zustand lesen und ansagen,
     Sicherheitsrückfrage, schalten, Zustand prüfen und ansagen – mit allen
@@ -641,6 +700,54 @@ class SwitchControl:
             ]
         return texts
 
+    def _midnight(self):
+        t = time.localtime()
+        return time.mktime((t.tm_year, t.tm_mon, t.tm_mday, 0, 0, 0,
+                            0, 0, -1))
+
+    def power(self, uid):
+        comp = self.skill.find(uid)
+        if comp is None:
+            self._say("Dieser Schalter ist nicht mehr vorhanden.")
+            return
+        try:
+            watt, _ = self.skill.meter.read(comp)
+        except (requests.RequestException, ValueError):
+            self._say(self._unreachable(comp))
+            return
+        if watt is None:
+            self._say("{} misst keine Leistung.".format(comp.spoken))
+            return
+        text = self.ctx.text.phrase(round(abs(watt)), "Watt")
+        self._say("{}: {}{}.".format(comp.spoken, text,
+                                     " Einspeisung" if watt < -1 else ""))
+
+    def usage(self, uid):
+        comp = self.skill.find(uid)
+        if comp is None:
+            self._say("Dieser Schalter ist nicht mehr vorhanden.")
+            return
+        try:
+            _, total = self.skill.meter.read(comp)
+        except (requests.RequestException, ValueError):
+            self._say(self._unreachable(comp))
+            return
+        wh, since = self.skill.meter.used_today(comp, total)
+        if wh is None:
+            self._say("{} misst keinen Verbrauch.".format(comp.spoken))
+            return
+        if wh >= 1000:
+            amount = self.ctx.text.phrase(wh / 1000.0, "Kilowattstunde",
+                                          decimals=1)
+        else:
+            amount = self.ctx.text.phrase(round(wh), "Wattstunde")
+        if since and since > self._midnight() + 15 * 60:
+            t = time.localtime(since)
+            when = "seit {}".format(self.ctx.text.clock(t.tm_hour, t.tm_min))
+        else:
+            when = "heute"
+        self._say("{} {}: {}.".format(comp.spoken, when, amount))
+
     def cancelled(self, uid, state):
         comp = self.skill.find(uid)
         name = comp.spoken if comp else "der Schalter"
@@ -672,6 +779,7 @@ class SwitchSkill(Skill):
         self.control = SwitchControl(self, self.locks, timeout,
                                      float(cfg.get("confirm_timeout", 8)))
         self.refresh = float(cfg.get("refresh", 600))
+        self.meter = EnergyMeter(self.ctx.cache, self.name, timeout)
         self.dispatcher = None
         self.lock = threading.Lock()
         self.busy = False
@@ -691,6 +799,7 @@ class SwitchSkill(Skill):
         self.report()
         if self.comps:
             self.locks.sync(self.comps)
+        self.meter.note(self.comps)
         self._preload(self.comps)
 
     def _preload(self, comps):
@@ -720,6 +829,8 @@ class SwitchSkill(Skill):
         for c in self.comps:
             line = "  {:<26} {} {:<3} ({}, {}) {}".format(
                 c.spoken, "<-", c.state_text(), c.model, c.host, c.uid)
+            if c.metering:
+                line += "  [Messung]"
             mode = self.locks.mode(c)
             if mode is None:
                 line += "  [Sperrliste fehlerhaft]"
@@ -740,6 +851,7 @@ class SwitchSkill(Skill):
         Cache speichern, Änderungen melden. Rückgabe: SwitchChanges."""
         comps = self.inventory.keep_offline(comps, failed, self.comps)
         changes = SwitchChanges(self.comps, comps)
+        self.meter.note(comps)
         with self.lock:
             self.comps, self.failed = comps, failed
             self.from_cache = False
@@ -802,11 +914,19 @@ class SwitchSkill(Skill):
             dispatcher.register("{} status".format(c.spoken),
                                 lambda u=c.uid: self.control.status(u),
                                 listed=False, group=self.DEVICE_GROUP)
+            if c.metering:
+                dispatcher.register("{} leistung".format(c.spoken),
+                                    lambda u=c.uid: self.control.power(u),
+                                    listed=False, group=self.DEVICE_GROUP)
+                dispatcher.register("{} verbrauch".format(c.spoken),
+                                    lambda u=c.uid: self.control.usage(u),
+                                    listed=False, group=self.DEVICE_GROUP)
             if not ok:
                 skipped.append(c.spoken)
         dispatcher.verbose = verbose
         dispatcher.describe_group(
-            self.DEVICE_GROUP, "<schalter> an|aus|umschalten|status, "
+            self.DEVICE_GROUP, "<schalter> an|aus|umschalten|status|"
+            "leistung|verbrauch, "
             "z. B. {} an".format(comps[0].spoken if comps else "licht"))
         if skipped:
             print("  switches: nicht sprechbar (Wortschatz): {}".format(
@@ -899,5 +1019,5 @@ class SwitchSkill(Skill):
         threading.Thread(target=worker, daemon=True).start()
 
     def help_text(self):
-        return ("Schalter: <name> an, aus, umschalten oder status, "
-                "liste schalter, schalter suchen")
+        return ("Schalter: <name> an, aus, umschalten, status, leistung "
+                "oder verbrauch, liste schalter, schalter suchen")
