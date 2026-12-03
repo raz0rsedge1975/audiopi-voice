@@ -1617,13 +1617,21 @@ class SkillContext:
     """Was ein Skill nutzen darf: Sprache, Töne, Lautstärke, Player, Cache."""
 
     def __init__(self, speech, tones, volume, player, cache, base_dir,
-                 stats=None, shellys=None, sleep=None, settings=None):
+                 stats=None, shellys=None, sleep=None, settings=None,
+                 search=None):
         self.sleep, self.settings = sleep, settings
+        self._search = search
         self.vocabulary = None          # Wortschatz (für Namensprüfungen)
         self.speech, self.tones, self.volume = speech, tones, volume
         self.player, self.cache, self.base_dir = player, cache, base_dir
         self._stats = stats
         self._shellys = shellys
+
+    def search_devices(self):
+        """Ganzes Netz neu nach Shellys durchsuchen (dauert einige
+        Sekunden); danach liefert shellys() die neue Liste."""
+        if self._search:
+            self._search()
 
     def shellys(self):
         """(generation, [{id, host, name, model, gen}]) aller Gen2+-Shellys
@@ -3624,7 +3632,8 @@ class VoiceAssistant:
                            stats=self.stats,
                            shellys=lambda: (self.observers.generation,
                                             list(self.observers.shellys)),
-                           sleep=self.sleep, settings=s)
+                           sleep=self.sleep, settings=s,
+                           search=lambda: self.observers.discover(full=True))
         ctx.vocabulary = self.dispatcher.vocabulary
         self.skills = SkillManager(ctx, s.path(s.skills_dir),
                                    s.path(s.skills_config))

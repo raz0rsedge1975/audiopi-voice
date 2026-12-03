@@ -1,6 +1,8 @@
 """Skill: schaltbare Shelly-Komponenten (Gen2/Gen3/Pro).
 
-Befehle: "schalter listen" / "liste schalter" (mit aktuellem Zustand)
+Befehle: "schalter listen" / "liste schalter" (alle, mit Zustand)
+         "liste schalter an|ein", "liste schalter aus" (nur diese)
+         "schalter suchen" / "schalter aktualisieren" (Netz neu durchsuchen)
 
 Stufe 1: Erkennung. Beim Start (und nach jeder neuen Netzsuche, z. B.
 "sensoren suchen") werden alle Shellys nach switch:N und light:N gefragt
@@ -118,6 +120,18 @@ class SwitchInventory:
         self.name_all(comps)
         return comps, failed
 
+    @staticmethod
+    def keep_offline(comps, failed, previous):
+        """Schalter von gerade nicht erreichbaren Shellys aus der vorigen
+        Liste behalten (mit bisherigem Namen) statt sie zu verlieren."""
+        hosts = {f["host"] for f in failed}
+        ids = {f["id"] for f in failed}
+        names = {c.spoken for c in comps}
+        kept = [c for c in previous
+                if (c.host in hosts or c.device_id in ids)
+                and c.spoken not in names]
+        return comps + kept
+
     def name_all(self, comps):
         per_device = {}
         for c in comps:
@@ -197,6 +211,7 @@ class SwitchSkill(Skill):
     title = "Schalter"
     devices = True                   # Liste direkt nach den Sensoren
     NONE = "Keine Schalter gefunden"
+    FILTER_WORDS = {"an": True, "ein": True, "aus": False}
     NOTICE_AFTER = 2.0               # s, danach "Moment"
 
     def setup(self):
@@ -206,13 +221,16 @@ class SwitchSkill(Skill):
             self.config.get("cache", "switches_cache.json")))
         self.dispatcher = None
         self.states = SwitchStates(self.config.get("state_timeout", 3))
-        self.ctx.speech.preload([self.NONE])
+        self.ctx.speech.preload([self.NONE, "Kein Schalter ist an.",
+                                 "Kein Schalter ist aus."])
         self.lock = threading.Lock()
         self.busy = False
         self.generation, shellys = self.ctx.shellys()
         self.comps, self.failed = self.inventory.collect(shellys)
         self.from_cache = False
         if shellys:
+            self.comps = self.inventory.keep_offline(
+                self.comps, self.failed, self.cache.load())
             self.cache.save(self.comps)
         else:
             self.comps, self.from_cache = self.cache.load(), True
@@ -246,6 +264,16 @@ class SwitchSkill(Skill):
     def register(self, dispatcher):
         self.dispatcher = dispatcher
         dispatcher.register_list("schalter", self.announce_list)
+        for word, on in self.FILTER_WORDS.items():
+            for phrase in ("liste schalter {}", "schalter listen {}"):
+                dispatcher.register(phrase.format(word),
+                                    lambda o=on: self.announce_filtered(o),
+                                    listed=False, group="schalter")
+        for phrase in ("schalter suchen", "schalter aktualisieren"):
+            dispatcher.register(phrase, self.search, listed=False,
+                                group="schalter")
+        dispatcher.describe_group(
+            "schalter", "liste schalter [an|aus], schalter suchen")
 
     def _fetch_states(self, comps):
         """Zustände holen; dauert es länger, kommt ein "Moment"."""
@@ -283,6 +311,8 @@ class SwitchSkill(Skill):
         def worker():
             try:
                 comps, failed = self.inventory.collect(shellys)
+                comps = self.inventory.keep_offline(comps, failed,
+                                                    self.comps)
                 old = [c.to_dict() for c in self.comps]
                 with self.lock:
                     self.comps, self.failed = comps, failed
@@ -296,5 +326,59 @@ class SwitchSkill(Skill):
 
         threading.Thread(target=worker, daemon=True).start()
 
+    def announce_filtered(self, on):
+        """Nur eingeschaltete (on=True) bzw. ausgeschaltete Schalter."""
+        with self.lock:
+            comps = list(self.comps)
+        word = "an" if on else "aus"
+        if not comps:
+            self.ctx.speech.say(self.NONE)
+            return
+        states = self._fetch_states(comps)
+        chosen = [c.spoken for c in comps
+                  if states.get((c.device_id, c.key)) is on]
+        offline = sum(1 for c in comps
+                      if states.get((c.device_id, c.key)) == "offline")
+        if not chosen:
+            text = "Kein Schalter ist {}.".format(word)
+        elif len(chosen) == 1:
+            text = "Ein Schalter ist {}: {}.".format(word, chosen[0])
+        else:
+            text = "{} Schalter sind {}: {}.".format(
+                len(chosen), word, ", ".join(chosen))
+        if offline:
+            text += " Einer nicht erreichbar." if offline == 1 else \
+                " {} nicht erreichbar.".format(offline)
+        self.ctx.speech.say(text)
+
+    def search(self):
+        """Netz neu durchsuchen, Schalter neu abfragen, Änderungen ansagen."""
+        self.ctx.speech.say("Moment")
+        self.ctx.search_devices()
+        generation, shellys = self.ctx.shellys()
+        comps, failed = self.inventory.collect(shellys)
+        comps = self.inventory.keep_offline(comps, failed, self.comps)
+        with self.lock:
+            old = {c.spoken for c in self.comps}
+            self.comps, self.failed = comps, failed
+            self.from_cache = False
+            self.generation = generation       # poll() nicht doppelt
+        if shellys:
+            self.cache.save(comps)
+        self.report()
+        new = {c.spoken for c in comps}
+        added = [c.spoken for c in comps if c.spoken not in old]
+        removed = sorted(old - new)
+        text = self.ctx.text.phrase(len(comps), "Schalter")
+        if not added and not removed:
+            text += ", keine Änderung."
+        else:
+            if added:
+                text += ", neu: {}".format(", ".join(added))
+            if removed:
+                text += ", weg: {}".format(", ".join(removed))
+            text += "."
+        self.ctx.speech.say(text)
+
     def help_text(self):
-        return "Schalter: schalter listen"
+        return "Schalter: liste schalter [an|aus], schalter suchen"
