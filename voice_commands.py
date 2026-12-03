@@ -1663,7 +1663,8 @@ class AudioPlayer:
 
     def _spawn(self, start=0):
         cmd = ["mpv", "--no-video", "--quiet", "--msg-level=all=warn",
-               "--volume={}".format(self.volume),
+               "--volume={}".format(self.current.get("volume")
+                                    or self.volume),
                "--input-ipc-server=" + self.sock_path]
         if self.audio_device:
             cmd.append("--audio-device=" + self.audio_device)
@@ -1720,13 +1721,16 @@ class AudioPlayer:
             pass
         return 0
 
-    def play(self, source, is_file=False, title=None):
+    def play(self, source, is_file=False, title=None, volume=None):
+        """volume: mpv-Lautstärke in % für diese Wiedergabe (z. B. leise
+        abgemischte Podcasts lauter); None = Standard (music_volume).
+        mpv rechnet kubisch: 40 % sind nur etwa -24 dB."""
         self.stop()
         if not self.available():
             print("  mpv fehlt (sudo apt install mpv)")
             return False
         self.current = {"source": source, "file": is_file,
-                        "title": title or source}
+                        "title": title or source, "volume": volume}
         print("  spiele:", self.current["title"])
         self._spawn()
         return True
@@ -4074,7 +4078,8 @@ class Settings:
         # Bedienung
         "window": 6.0,             # Sekunden Zuhörfenster
         "done_tone": True,         # Ende-Ton nach Ansagen
-        "music_volume": 40,        # % der Mixer-Lautstärke für Radio/Audio
+        # mpv-Lautstärke für Radio/Audio in % (kubisch: 40 = ca. -24 dB)
+        "music_volume": 70,
         "volume_step": 10,         # % pro lauter/leiser
         "volume_min": 10,          # % untere Grenze
         "priority_commands": ["stopp", "stop"],   # greifen überall im Satz

@@ -87,7 +87,7 @@ wenig RAM und eine schonend beschriebene microSD ausgelegt.
 | `timer [für] <n> minuten` (1–60), `timer status`, `timer abbrechen` | Timer; klingelt bis `stopp` (max. 60 s) |
 | `wecker <stunde> uhr [<minute>]` (5er-Schritte), `wecker status`, `wecker aus` | Wecker, übersteht Neustart; optional Radio statt Klingeln (`alarm_clock.radio`) |
 | `sonnenaufgang`, `sonnenuntergang` | offline berechnet für den Heimatort |
-| `nachrichten` | neueste „tagesschau in 100 Sekunden“ (Feed in `news.feed` änderbar) |
+| `nachrichten` | neueste „tagesschau in 100 Sekunden“ (Feed in `news.feed`, Lautstärke in `news.volume` änderbar) |
 | `programm neu starten`, `system neu starten` | nach Rückfrage („ja neustarten“): Dienst bzw. Pi neu starten |
 | `hallo`, `guten morgen/tag/abend` | Begrüßung, „guten …“ passend zur Uhrzeit |
 | `schlafe [für] <n> minuten` (1–60), `schlafe` (10 min) | Mikrofon für die Zeit physisch aus; früher wecken nur per Neustart (feste tägliche Zeit: siehe Ruhezeit) |

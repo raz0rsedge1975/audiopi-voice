@@ -4,7 +4,9 @@
 Befehle: "nachrichten"
 
 skills.json (optional):
-    "news": {"feed": "https://.../podcast.xml", "title": "Nachrichten"}
+    "news": {"feed": "https://.../podcast.xml", "title": "Nachrichten",
+             "volume": 100}      # mpv-% (Podcasts sind leiser abgemischt
+                                 # als Radio; music_volume gilt hier nicht)
 """
 import xml.etree.ElementTree as ET
 
@@ -41,6 +43,7 @@ class NewsSkill(Skill):
     def setup(self):
         self.feed = PodcastFeed(self.config.get("feed") or DEFAULT_FEED)
         self.label = self.config.get("title", "tagesschau in 100 Sekunden")
+        self.volume = int(self.config.get("volume", 100))
 
     def play(self):
         try:
@@ -53,7 +56,7 @@ class NewsSkill(Skill):
                                 "erreichbar.")
             return
         print("  news: {}".format(title or url))
-        self.ctx.player.play(url, title=self.label)
+        self.ctx.player.play(url, title=self.label, volume=self.volume)
 
     def register(self, dispatcher):
         dispatcher.register("nachrichten", self.play)
