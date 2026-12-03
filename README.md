@@ -35,6 +35,9 @@ Raspbian 10 (Buster, 32 Bit, Python 3.7).
   fangen Fehlerkennungen ab, Befehle brauchen `command_min_conf`. Jeder
   Kandidat steht als „Wake-Kandidat: … conf=… pegel=…“ im Log – damit
   lassen sich die Schwellen an den Raum anpassen.
+- **Schnelles Satzende**: eigene Erkennung – ändert sich das
+  Zwischenergebnis nicht mehr und ist es `endpoint_silence` Sekunden
+  (0,35) still, wird der Satz sofort abgeschlossen statt auf Vosk zu warten.
 - **Selbstheilung**: kein Netz → rote LED, Neuversuch jede Minute.
 - **Sprach-Cache**: feste Ansagen, Sensor-Bausteine und Messwerte werden
   vorberechnet. Messwerte („3, Grad Celsius“) werden mit kurzer Pause davor

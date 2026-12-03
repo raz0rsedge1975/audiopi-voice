@@ -471,12 +471,20 @@ class CommandRecognizer:
         Der Rohtext mit [unk] (= unbekanntes Wort) steht in self.raw,
         die Wörter mit Sicherheit (0..1) in self.words."""
         if self.rec.AcceptWaveform(data):
-            result = json.loads(self.rec.Result())
-            self.raw = result.get("text", "")
-            self.words = [(w.get("word", ""), float(w.get("conf", 1.0)))
-                          for w in result.get("result", [])]
-            return self._clean(self.raw)
+            return self._take(self.rec.Result())
         return None
+
+    def finish(self):
+        """Satz sofort abschließen (eigene Satzende-Erkennung) – liefert
+        das fertige Ergebnis mit Sicherheit je Wort wie feed()."""
+        return self._take(self.rec.FinalResult())
+
+    def _take(self, result_json):
+        result = json.loads(result_json)
+        self.raw = result.get("text", "")
+        self.words = [(w.get("word", ""), float(w.get("conf", 1.0)))
+                      for w in result.get("result", [])]
+        return self._clean(self.raw)
 
     raw = ""
     words = []
@@ -564,6 +572,40 @@ class WakeGate:
                 utterance.text, mean, self.command_conf))
             return False, False
         return True, min(confs) >= self.command_conf
+
+
+class EndpointDetector:
+    """Schnelleres Satzende als Vosk: ändert sich das Zwischenergebnis
+    nicht mehr und ist es seit `silence` Sekunden still (Pegel mindestens
+    `drop` dB unter dem lautesten Abschnitt des Satzes), wird der Satz
+    abgeschlossen."""
+
+    def __init__(self, silence=0.35, drop=15.0, rate=16000):
+        self.silence, self.drop, self.rate = silence, drop, rate
+        self.reset()
+
+    def reset(self):
+        self.last, self.peak, self.quiet = "", -90.0, 0.0
+
+    @staticmethod
+    def level(chunk):
+        rms = audioop.rms(chunk, 2) if chunk else 0
+        return 20 * math.log10(rms / 32768.0) if rms else -90.0
+
+    def update(self, chunk, partial):
+        """True = jetzt abschließen."""
+        if not partial:
+            self.reset()
+            return False
+        level = self.level(chunk)
+        if partial != self.last:            # es wird noch gesprochen
+            self.last, self.quiet = partial, 0.0
+        self.peak = max(self.peak, level)
+        if level < self.peak - self.drop:
+            self.quiet += len(chunk) / 2.0 / self.rate
+        else:
+            self.quiet = 0.0
+        return self.quiet >= self.silence
 
 
 class UtteranceBuffer:
@@ -3384,6 +3426,8 @@ class Settings:
         "command_min_conf": 0.7,   # Mindestsicherheit der Befehlswörter
         "wake_decoys": ["komm", "kommt", "kommen", "kompott", "komplett",
                         "kompass", "kommentar", "konzert"],
+        "endpoint_silence": 0.35,  # s Stille bis Satzende (schneller als Vosk)
+        "audio_chunk": 0.1,        # s je Mikrofon-Lesestück
         "sleep_default": 10,       # min für "schlafe" ohne Zeitangabe
         "ready_text": "Initialisierung abgeschlossen, ich bin empfangsbereit.",
         # Als Dienst: true = Ausgaben auf den Terminals des angemeldeten
@@ -3612,6 +3656,7 @@ class VoiceAssistant:
             if self.hardware.leds else NullLeds()
         self.feedback = Feedback(leds, self.tones, self.speech, self.status)
         self.buffer = UtteranceBuffer()
+        self.endpoint = EndpointDetector(float(s.endpoint_silence))
         self.session = WakeSession(self.dispatcher, self.feedback,
                                    window=s.window, player=self.player,
                                    done_tone=s.done_tone,
@@ -3644,6 +3689,7 @@ class VoiceAssistant:
             self.audio.flush()
         self.recognizer.reset()
         self.buffer.clear()
+        self.endpoint.reset()
 
     def _maintenance(self):
         """Hintergrund-Ergebnisse übernehmen (nur im Ruhezustand)."""
@@ -3665,7 +3711,13 @@ class VoiceAssistant:
         data = self.audio.read()
         self.buffer.append(data)
         text = self.recognizer.feed(data)
+        partial = None
+        if text is None:              # eigenes, schnelleres Satzende
+            partial = self.recognizer.partial()
+            if self.endpoint.update(data, partial):
+                text = self.recognizer.finish()
         if text is not None:          # Satzende: Audio des Satzes abholen
+            self.endpoint.reset()
             utterance = Utterance(text, self.recognizer.raw,
                                   self.buffer.take(), self.recognizer.words)
         if text:
@@ -3674,7 +3726,8 @@ class VoiceAssistant:
             if self.session.handle(text, utterance):
                 self._clear()
         else:
-            action = self.session.handle_partial(self.recognizer.partial())
+            action = self.session.handle_partial(
+                partial if partial is not None else self.recognizer.partial())
             if action:
                 self._clear(flush=(action == "flush"))
         if self.session.tick():
@@ -3710,7 +3763,9 @@ class VoiceAssistant:
         try:
             self.build()
             index, channels, _ = self.hardware.mic
-            self.audio = AudioInput(device_index=index, channels=channels)
+            self.audio = AudioInput(
+                device_index=index, channels=channels,
+                chunk=max(400, int(16000 * float(self.s.audio_chunk))))
             self._new_recognizer()
             self.refresher.start()
             self.speech.say(self.s.ready_text)
