@@ -212,7 +212,7 @@ class SwitchSkill(Skill):
     devices = True                   # Liste direkt nach den Sensoren
     NONE = "Keine Schalter gefunden"
     FILTER_WORDS = {"an": True, "ein": True, "aus": False}
-    NOTICE_AFTER = 2.0               # s, danach "Moment"
+    NOTICE_AFTER = 2.0               # s, danach Warte-Ansage
 
     def setup(self):
         self.inventory = SwitchInventory(self.ctx.text,
@@ -276,7 +276,7 @@ class SwitchSkill(Skill):
             "schalter", "liste schalter [an|aus], schalter suchen")
 
     def _fetch_states(self, comps):
-        """Zustände holen; dauert es länger, kommt ein "Moment"."""
+        """Zustände holen; dauert es länger, kommt die Warte-Ansage."""
         result = {}
         t = threading.Thread(
             target=lambda: result.update(self.states.fetch(comps)),
@@ -284,7 +284,7 @@ class SwitchSkill(Skill):
         t.start()
         t.join(self.NOTICE_AFTER)
         if t.is_alive():
-            self.ctx.speech.say("Moment")
+            self.ctx.speech.say_wait()
             t.join()
         return result
 
@@ -353,7 +353,7 @@ class SwitchSkill(Skill):
 
     def search(self):
         """Netz neu durchsuchen, Schalter neu abfragen, Änderungen ansagen."""
-        self.ctx.speech.say("Moment")
+        self.ctx.speech.say_wait()
         self.ctx.search_devices()
         generation, shellys = self.ctx.shellys()
         comps, failed = self.inventory.collect(shellys)

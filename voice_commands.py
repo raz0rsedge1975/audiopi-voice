@@ -658,7 +658,31 @@ def keep_pace(original, text):
     return Paced(text) if isinstance(original, Paced) else text
 
 
-class SpeechOutput:
+class SpeechCommon:
+    """Gemeinsames aller Sprachausgaben: Warte-Ansage und Schutz für
+    Einzelwörter (Piper spricht ein nacktes "Hallo"/"Moment" unverständlich
+    schnell – mit "!" klingt es sauber)."""
+
+    wait_text = "Einen Moment, bitte."
+    END = (".", "!", "?", ":", ";", ",")
+
+    def set_wait_text(self, text):
+        self.wait_text = text or self.wait_text
+
+    def say_wait(self):
+        """Kurze Ansage, dass gleich etwas kommt."""
+        self.say(self.wait_text)
+
+    @classmethod
+    def complete(cls, sentence):
+        """Ein Wort ohne Satzzeichen am Ende bekommt ein "!"."""
+        text = sentence.strip()
+        if len(text.split()) == 1 and not text.endswith(cls.END):
+            return keep_pace(sentence, text + "!")
+        return sentence
+
+
+class SpeechOutput(SpeechCommon):
     """Spricht Antworten über den Speaker (offline, espeak-ng).
 
     Der Text geht über stdin an espeak-ng, damit z. B. "-2 Grad" nicht als
@@ -764,7 +788,7 @@ class PiperProcess:
         return path
 
 
-class PiperSpeech:
+class PiperSpeech(SpeechCommon):
     """Neuronale Sprachausgabe mit dem Piper-Binary als Dauerprozess.
 
     - Satzweise: Texte werden in Sätze zerlegt; der erste Satz wird
@@ -883,8 +907,8 @@ class PiperSpeech:
     def split(self, text):
         clean = " ".join(self.lexicon.apply(text).split())
         if isinstance(text, Paced):          # Baustein nicht zerlegen
-            return [Paced(clean)] if clean else []
-        return [p for p in self.SENTENCE.split(clean) if p]
+            return [self.complete(Paced(clean))] if clean else []
+        return [self.complete(p) for p in self.SENTENCE.split(clean) if p]
 
     def _play(self, path):
         if self.abort:
@@ -952,7 +976,8 @@ class PiperSpeech:
         """Ansage aus Teilen, z. B. ["Garage: Temperatur", "5", "Grad
         Celsius"]: feste Teile kommen aus dem Cache, nur Fehlendes wird
         berechnet; alles wird als eine Datei abgespielt."""
-        parts = [keep_pace(p, " ".join(self.lexicon.apply(p).split()))
+        parts = [self.complete(keep_pace(
+                     p, " ".join(self.lexicon.apply(p).split())))
                  for p in parts if p and p.strip()]
         if not parts:
             return
@@ -2475,7 +2500,7 @@ class SensorAnnouncer:
         self.no_unit = set()
 
     def _read(self, gw, sensor_id, notice_after=2.0):
-        """Liest den Wert; dauert es länger, kommt ein kurzes "Moment"."""
+        """Liest den Wert; dauert es länger, kommt die Warte-Ansage."""
         result = {}
 
         def worker():
@@ -2488,7 +2513,7 @@ class SensorAnnouncer:
         t.start()
         t.join(notice_after)
         if t.is_alive():
-            self.speech.say("Moment")
+            self.speech.say_wait()
             t.join()
         if "error" in result:
             raise result["error"]
@@ -3436,6 +3461,7 @@ class Settings:
                         "kompass", "kommentar", "konzert"],
         "endpoint_silence": 0.35,  # s Stille bis Satzende (schneller als Vosk)
         "audio_chunk": 0.1,        # s je Mikrofon-Lesestück
+        "wait_text": "Einen Moment, bitte.",   # wenn etwas dauert
         "sleep_default": 10,       # min für "schlafe" ohne Zeitangabe
         "ready_text": "Initialisierung abgeschlossen, ich bin empfangsbereit.",
         # Als Dienst: true = Ausgaben auf den Terminals des angemeldeten
@@ -3527,7 +3553,7 @@ class VoiceAssistant:
     Hauptschleife: Mikrofon -> Vosk -> WakeSession -> Befehle."""
 
     PRELOAD = [
-        "Moment", "Ich bin wieder wach", "Maximale Lautstärke", "Minimale Lautstärke",
+        "Ich bin wieder wach", "Maximale Lautstärke", "Minimale Lautstärke",
         "Keine Änderungen bei den Sensoren", "Kein BLE-Observer erreichbar",
         "Keine Sensoren gefunden", "Der Wetterdienst ist nicht erreichbar",
         "Kein Sender gespeichert", "Lautstärke nicht lesbar",
@@ -3580,6 +3606,8 @@ class VoiceAssistant:
             cache_dir=s.path(s.tts_cache), number_rate=s.number_rate,
             number_gap=s.speech_pause)
         self.speech.set_lexicon(SpeechLexicon(s.pronunciation))
+        self.speech.set_wait_text(s.wait_text)
+        self.speech.preload([s.wait_text])
         self.tones = ToneFeedback()
 
     def _build_recognition(self):
