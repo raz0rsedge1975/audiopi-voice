@@ -557,6 +557,18 @@ class WakeGate:
             "angenommen" if not reason else "verworfen ({})".format(reason)))
         return reason is None
 
+    def confirm_ok(self, utterance, min_conf):
+        """Bestätigung: jedes Wort mindestens min_conf sicher."""
+        if utterance is None or not utterance.words:
+            return True
+        low = [(w, c) for w, c in utterance.words
+               if w != "[unk]" and c < min_conf]
+        if low:
+            print("  Bestätigung unsicher: {} (< {:.2f})".format(
+                ", ".join("{}={:.2f}".format(w, c) for w, c in low),
+                min_conf))
+        return not low
+
     def command_check(self, utterance):
         """(ok, tolerant): ok = mittlere Sicherheit reicht, tolerant = jedes
         Wort sicher (sonst nur exakte Befehle). Ohne Angaben: (True, True)."""
@@ -1643,14 +1655,28 @@ class SkillContext:
 
     def __init__(self, speech, tones, volume, player, cache, base_dir,
                  stats=None, shellys=None, sleep=None, settings=None,
-                 search=None):
+                 search=None, confirm=None, grammar_changed=None):
         self.sleep, self.settings = sleep, settings
         self._search = search
+        self._confirm, self._grammar_changed = confirm, grammar_changed
         self.vocabulary = None          # Wortschatz (für Namensprüfungen)
         self.speech, self.tones, self.volume = speech, tones, volume
         self.player, self.cache, self.base_dir = player, cache, base_dir
         self._stats = stats
         self._shellys = shellys
+
+    def confirm(self, question, accept, on_yes, on_no=None, timeout=8.0):
+        """Sicherheitsrückfrage: question sagen, nur die Antwort `accept`
+        (z. B. "ja einschalten") führt on_yes aus, sonst on_no."""
+        if not self._confirm:
+            return False
+        self._confirm(question, accept, on_yes, on_no, timeout)
+        return True
+
+    def grammar_changed(self):
+        """Befehle wurden geändert -> Erkennung im Ruhezustand neu bauen."""
+        if self._grammar_changed:
+            self._grammar_changed()
 
     def search_devices(self):
         """Ganzes Netz neu nach Shellys durchsuchen (dauert einige
@@ -2763,6 +2789,16 @@ class CommandDispatcher:
         return list(self.actions) if all_ else list(self.listed)
 
     decoys = ()
+    extra = ()
+
+    def add_grammar(self, phrases):
+        """Zusätzliche Phrasen nur für die Erkennung (z. B. Antworten auf
+        Rückfragen wie "ja einschalten"); lösen allein nichts aus."""
+        verbose, self.verbose = self.verbose, False
+        known = [p for p in (self.adapt(x) for x in phrases) if p]
+        self.verbose = verbose
+        self.extra = tuple(dict.fromkeys(list(self.extra) + known))
+        return known
 
     def set_decoys(self, words):
         """Ausweichwörter, die ähnlich wie das Wake-Word klingen: Vosk kann
@@ -2782,8 +2818,8 @@ class CommandDispatcher:
         """Grammatik: Wake-Word, Befehle allein und am Stück gesprochen,
         dazu die Auslösewörter der Frei-Befehle und Ausweichwörter."""
         free = [w for w in self.free if w not in self.actions]
-        return ([self.wake_word] + list(self.decoys) + list(self.actions)
-                + free
+        return ([self.wake_word] + list(self.decoys) + list(self.extra)
+                + list(self.actions) + free
                 + ["{} {}".format(self.wake_word, p)
                    for p in list(self.actions) + free])
 
@@ -3083,6 +3119,24 @@ class DeviceRefresher:
 SensorRefresher = DeviceRefresher      # alter Name
 
 
+class PendingConfirm:
+    """Eine offene Sicherheitsrückfrage: nur `accept` (exakt, sicher
+    erkannt) führt on_yes aus; alles andere, "nein"/"abbrechen" oder
+    Zeitablauf führt on_no aus."""
+
+    def __init__(self, accept, on_yes, on_no=None, timeout=8.0):
+        self.accept = " ".join(accept.split())
+        self.on_yes, self.on_no, self.timeout = on_yes, on_no, timeout
+
+    def yes(self):
+        return self.on_yes() is not False
+
+    def no(self):
+        if self.on_no:
+            self.on_no()
+        return True
+
+
 class WakeSession:
     """Zweistufige Erkennung: erst Wake-Word, dann Befehl im Zeitfenster.
 
@@ -3097,6 +3151,8 @@ class WakeSession:
         self.window, self.player = window, player
         self.done_tone = done_tone
         self.choices = {}             # Antwortwörter -> Befehl (Rückfrage)
+        self.pending = None           # offene Sicherheitsrückfrage
+        self.confirm_conf = 0.85
         self.transcriber = transcriber
         self.deadline = None
         self.unknown_said = False
@@ -3119,6 +3175,35 @@ class WakeSession:
         self._close()
         self.feedback.idle()
 
+    CANCEL_WORDS = ("nein", "abbrechen")
+
+    def confirm(self, question, accept, on_yes, on_no=None, timeout=8.0):
+        """Sicherheitsrückfrage stellen (aus einem Befehl heraus). Das
+        Fenster bleibt danach offen, bis "accept", etwas anderes oder der
+        Zeitablauf kommt."""
+        self.pending = PendingConfirm(accept, on_yes, on_no, timeout)
+        print("  Rückfrage: {} (erwartet: {})".format(question, accept))
+        if self.feedback.speech:
+            self.feedback.speech.say(question)
+
+    def _await_confirm(self):
+        self.feedback.leds.show("listen")
+        self.feedback.tones.play("start")
+        self.deadline = time.time() + self.pending.timeout
+
+    def _resolve_confirm(self, words, utterance):
+        """Antwort auf die Sicherheitsrückfrage; True = erledigt."""
+        pending, self.pending = self.pending, None
+        said = " ".join(words)
+        if said == pending.accept and \
+                self.gate.confirm_ok(utterance, self.confirm_conf):
+            print("  bestätigt:", said)
+            self._run(None, action=pending.yes)
+            return True
+        print("  nicht bestätigt ({}) -> abgebrochen".format(said or "-"))
+        self._run(None, action=pending.no)
+        return True
+
     def _close(self):
         self.deadline = None
         self.choices = {}
@@ -3133,6 +3218,9 @@ class WakeSession:
         before = self.feedback.spoken_count()
         ok = action() if action else self.dispatcher.execute(command,
                                                              tolerant)
+        if ok and self.pending:            # Befehl hat nachgefragt
+            self._await_confirm()
+            return ok
         if ok:
             spoke = self.feedback.spoken_count() != before
             started = self.player is not None and self.player.playing()
@@ -3212,8 +3300,18 @@ class WakeSession:
         phrase = self._priority(text)
         if phrase:
             print("  {} -> {} (Vorrang)".format(text, phrase))
+            if self.pending:
+                self.pending = None
+                print("  Rückfrage abgebrochen")
             self._run(phrase, False)
             return True
+        if self.pending and self.listening:
+            while words and words[0] == wake:
+                words = words[1:]
+            if not words:
+                self.keep_alive()
+                return False
+            return self._resolve_confirm(words, utterance)
         if not self.listening:
             if wake not in words:
                 if self.dispatcher.match(text):
@@ -3280,10 +3378,16 @@ class WakeSession:
         if phrase:
             print("erkannt (sofort): {} -> {} (Vorrang)".format(partial,
                                                                 phrase))
+            if self.pending:
+                self.pending = None
+                print("  Rückfrage abgebrochen")
             self._run(phrase, False)
             return "flush"
         if not self.listening:
             return None      # Wake-Word erst im fertigen Satz (WakeGate)
+        if self.pending:
+            self.keep_alive()
+            return None      # Antwort erst im fertigen Satz
         while words and words[0] == wake:
             words = words[1:]
         if words and self.dispatcher.unambiguous(" ".join(words)):
@@ -3300,6 +3404,11 @@ class WakeSession:
 
     def tick(self):
         """True, wenn das Fenster gerade abgelaufen ist."""
+        if self.listening and time.time() > self.deadline and self.pending:
+            pending, self.pending = self.pending, None
+            print("  keine Bestätigung -> abgebrochen")
+            self._run(None, action=pending.no)
+            return True
         if self.listening and time.time() > self.deadline:
             self.deadline = None
             self.feedback.timeout()
@@ -3457,6 +3566,7 @@ class Settings:
         "wake_min_conf": 0.9,      # Mindestsicherheit des Wake-Words
         "wake_min_level": -50,     # dBFS, leiser -> ignoriert
         "command_min_conf": 0.7,   # Mindestsicherheit der Befehlswörter
+        "confirm_min_conf": 0.85,  # Sicherheit je Wort bei Bestätigungen
         "wake_decoys": ["komm", "kommt", "kommen", "kompott", "komplett",
                         "kompass", "kommentar", "konzert"],
         "endpoint_silence": 0.35,  # s Stille bis Satzende (schneller als Vosk)
@@ -3585,6 +3695,11 @@ class VoiceAssistant:
         }
 
     # --- Aufbau --------------------------------------------------------
+    grammar_dirty = False
+
+    def _mark_grammar(self):
+        self.grammar_dirty = True
+
     def build(self):
         self.sleep = SleepControl()
         self.hardware = AudioHardware(self.s.mic, self.s.sound_card,
@@ -3615,6 +3730,7 @@ class VoiceAssistant:
         self.model = Model(self.s.path(self.s.vosk_model))
         self.dispatcher = CommandDispatcher(
             self.s.wake_word, vocabulary=Vocabulary(self.model))
+        self.dispatcher.add_grammar(WakeSession.CANCEL_WORDS)
         decoys = self.dispatcher.set_decoys(self.s.wake_decoys)
         print("Ausweichwörter:", ", ".join(decoys) or "-")
 
@@ -3661,7 +3777,9 @@ class VoiceAssistant:
                            shellys=lambda: (self.observers.generation,
                                             list(self.observers.shellys)),
                            sleep=self.sleep, settings=s,
-                           search=lambda: self.observers.discover(full=True))
+                           search=lambda: self.observers.discover(full=True),
+                           confirm=lambda *a: self.session.confirm(*a),
+                           grammar_changed=self._mark_grammar)
         ctx.vocabulary = self.dispatcher.vocabulary
         self.skills = SkillManager(ctx, s.path(s.skills_dir),
                                    s.path(s.skills_config))
@@ -3702,6 +3820,7 @@ class VoiceAssistant:
                                                  s.wake_min_conf,
                                                  s.wake_min_level,
                                                  s.command_min_conf))
+        self.session.confirm_conf = float(s.confirm_min_conf)
         self.feedback.idle()          # LED je nach Systemzustand
 
     def _preload(self):
@@ -3736,7 +3855,9 @@ class VoiceAssistant:
             self.player.poll()
             if self.status.take_changed():
                 self.feedback.idle()
-        if self.refresher.take_dirty():
+        if self.refresher.take_dirty() or (self.grammar_dirty and
+                                           not self.session.listening):
+            self.grammar_dirty = False
             self._new_recognizer()
             self.audio.flush()
             self.speech.preload([self.help.text()]

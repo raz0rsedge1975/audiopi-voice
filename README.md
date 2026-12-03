@@ -55,6 +55,8 @@ Raspbian 10 (Buster, 32 Bit, Python 3.7).
 | `lauter`, `leiser`, `lautstärke eins … zehn`, `lautstärke` | Lautstärke |
 | `stopp` | beendet alles, was gerade läuft |
 | `liste schalter`, `liste schalter an\|aus` | Shelly-Schalter mit Zustand bzw. nur die an/aus |
+| `<schalter> an\|aus\|umschalten` | schaltet nach Sicherheitsrückfrage („Zum Einschalten sag: ja einschalten“), Zustand vorher und nachher wird angesagt |
+| `<schalter> status` | Zustand ansagen |
 | `schalter suchen` | Netz neu durchsuchen, neue/weggefallene Schalter ansagen |
 | `hallo`, `guten morgen/tag/abend` | Begrüßung, „guten …“ passend zur Uhrzeit |
 | `schlafe [für] <n> minuten` (1–60), `schlafe` (10 min) | Mikrofon für die Zeit physisch aus; früher wecken nur per Neustart |
