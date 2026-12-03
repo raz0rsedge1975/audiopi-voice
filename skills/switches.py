@@ -625,6 +625,22 @@ class SwitchControl:
             self._say("Schalten fehlgeschlagen, {} ist weiterhin {}.{}"
                       .format(comp.spoken, self.WORD[after.output], errors))
 
+    def sentences(self, comp):
+        """Die häufigsten Sätze zu einem Schalter (zum Vorberechnen),
+        genau so, wie sie später gesagt werden."""
+        name = comp.spoken[:1].upper() + comp.spoken[1:]
+        texts = []
+        for state in (True, False):
+            word, target = self.WORD[state], not state
+            texts += [
+                "{} ist {}.".format(name, word),
+                "{} ist {}. Zum {} sag: ja {}.".format(
+                    name, word, self.NOUN[target], self.VERB[target]),
+                "{} ist jetzt {}.".format(name, word),
+                "Abgebrochen. {} bleibt {}.".format(name, word),
+            ]
+        return texts
+
     def cancelled(self, uid, state):
         comp = self.skill.find(uid)
         name = comp.spoken if comp else "der Schalter"
@@ -675,6 +691,14 @@ class SwitchSkill(Skill):
         self.report()
         if self.comps:
             self.locks.sync(self.comps)
+        self._preload(self.comps)
+
+    def _preload(self, comps):
+        """Schalter-Sätze in Ruhephasen vorberechnen (erster Befehl ohne
+        Rechenpause)."""
+        texts = [t for c in comps for t in self.control.sentences(c)]
+        if texts:
+            self.ctx.speech.preload(texts, low=True)
 
     # --- Liste ---------------------------------------------------------
     def find(self, uid):
@@ -734,6 +758,7 @@ class SwitchSkill(Skill):
             self.report()
         if changes.names_changed and comps:
             self.locks.sync(comps)
+            self._preload(comps)
         return changes
 
     def rescan(self, announce=True):

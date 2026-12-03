@@ -881,8 +881,12 @@ class PiperSpeech(SpeechCommon):
         threading.Thread(target=self._preloader, daemon=True).start()
 
     # --- Piper-Prozess -------------------------------------------------
+    failures = ()                        # Zeitpunkte der Piper-Ausfälle
+
     def _restart(self):
         print("Piper ausgefallen, starte neu ...")
+        self.failures = tuple(t for t in self.failures
+                              if time.time() - t < 600) + (time.time(),)
         self.piper.restart()
 
     def _live(self):
@@ -1789,12 +1793,14 @@ class SkillContext:
     def __init__(self, speech, tones, volume, player, cache, base_dir,
                  stats=None, shellys=None, sleep=None, settings=None,
                  search=None, confirm=None, grammar_changed=None,
-                 network_ok=None, notices=None, alarm=None):
+                 network_ok=None, notices=None, alarm=None,
+                 request_exit=None):
         self.sleep, self.settings = sleep, settings
         self._search = search
         self._confirm, self._grammar_changed = confirm, grammar_changed
         self._network_ok = network_ok
         self._notices, self._alarm = notices, alarm
+        self._request_exit = request_exit
         self.vocabulary = None          # Wortschatz (für Namensprüfungen)
         self.backup = getattr(settings, "backup", None)
         self.speech, self.tones, self.volume = speech, tones, volume
@@ -1803,6 +1809,16 @@ class SkillContext:
         self._shellys = shellys
 
     _skill_configs = None
+
+    def is_service(self):
+        """True, wenn das Programm als systemd-Dienst läuft."""
+        return ServiceConsole.is_service()
+
+    def exit_program(self, code=0):
+        """Programm nach dem laufenden Befehl geordnet beenden; Code != 0
+        lässt systemd den Dienst neu starten."""
+        if self._request_exit:
+            self._request_exit(code)
 
     def skill_config(self, name):
         """Konfiguration eines anderen Skills aus skills.json (nur lesen),
@@ -3634,6 +3650,51 @@ class CommandHelp:
         self.speech.say(self.text())
 
 
+class SelfGuard:
+    """Selbstschutz: Ist der freie RAM über `window` Sekunden unter
+    `min_mb`, oder fällt Piper in 10 Minuten `max_failures`-mal aus, wird
+    ein Neustart des Dienstes angefordert (in einer Ruhephase, per
+    Fehlercode – systemd startet neu). Nur als Dienst, sonst nur Log."""
+
+    CHECK = 10.0                     # s zwischen zwei Prüfungen
+
+    def __init__(self, enabled=True, min_mb=30, window=60, max_failures=3,
+                 speech=None):
+        self.enabled, self.min_mb, self.window = enabled, min_mb, window
+        self.max_failures, self.speech = max_failures, speech
+        self.low_since, self.next_check, self.warned = None, 0.0, False
+
+    @staticmethod
+    def available_mb():
+        try:
+            with open("/proc/meminfo") as f:
+                for line in f:
+                    if line.startswith("MemAvailable:"):
+                        return int(line.split()[1]) / 1024.0
+        except (OSError, ValueError, IndexError):
+            pass
+        return None
+
+    def reason(self):
+        """Grund für einen Neustart oder None (höchstens alle CHECK s)."""
+        now = time.time()
+        if not self.enabled or now < self.next_check:
+            return None
+        self.next_check = now + self.CHECK
+        failures = len(getattr(self.speech, "failures", ()))
+        if failures >= self.max_failures:
+            return "Piper {}x ausgefallen in 10 Minuten".format(failures)
+        mb = self.available_mb()
+        if mb is None or mb >= self.min_mb:
+            self.low_since = None
+            return None
+        self.low_since = self.low_since or now
+        if now - self.low_since >= self.window:
+            return "RAM knapp ({:.0f} MB frei seit {:.0f} s)".format(
+                mb, now - self.low_since)
+        return None
+
+
 class SleepControl:
     """Schlaf-Modus: für eine Zeit wird physisch nicht zugehört.
 
@@ -3807,6 +3868,8 @@ class Settings:
         "endpoint_silence": 0.35,  # s Stille bis Satzende (schneller als Vosk)
         "audio_chunk": 0.1,        # s je Mikrofon-Lesestück
         "wait_text": "Einen Moment, bitte.",   # wenn etwas dauert
+        "auto_restart": True,      # Selbstschutz: Neustart bei RAM-/Piper-Not
+        "guard_min_mb": 30,        # MB freier RAM, darunter 60 s -> Neustart
         "sleep_default": 10,       # min für "schlafe" ohne Zeitangabe
         "ready_text": "Initialisierung abgeschlossen, ich bin empfangsbereit.",
         # Als Dienst: true = Ausgaben auf den Terminals des angemeldeten
@@ -3948,12 +4011,20 @@ class VoiceAssistant:
 
     # --- Aufbau --------------------------------------------------------
     grammar_dirty = False
+    exit_code = None
+    RESTART_CODE = 3                 # != 0 -> systemd (Restart=on-failure)
+
+    def request_exit(self, code):
+        """Hauptschleife geordnet beenden (z. B. Neustart des Dienstes)."""
+        self.exit_code = code
 
     def _mark_grammar(self):
         self.grammar_dirty = True
 
     def build(self):
         self.sleep = SleepControl()
+        self.guard = SelfGuard(bool(self.s.auto_restart),
+                               float(self.s.guard_min_mb))
         self.hardware = AudioHardware(self.s.mic, self.s.sound_card,
                                       self.s.mixer_control,
                                       self.s.leds).detect()
@@ -3975,6 +4046,7 @@ class VoiceAssistant:
         self.speech.set_lexicon(SpeechLexicon(s.pronunciation))
         self.speech.set_wait_text(s.wait_text)
         self.speech.preload([s.wait_text])
+        self.guard.speech = self.speech
         self.tones = ToneFeedback()
 
     def _build_recognition(self):
@@ -4037,7 +4109,8 @@ class VoiceAssistant:
                            grammar_changed=self._mark_grammar,
                            network_ok=lambda: self.status.state !=
                            SystemStatus.NO_NETWORK,
-                           notices=self.notices, alarm=self.alarm)
+                           notices=self.notices, alarm=self.alarm,
+                           request_exit=self.request_exit)
         ctx.vocabulary = self.dispatcher.vocabulary
         self.skills = SkillManager(ctx, s.path(s.skills_dir),
                                    s.path(s.skills_config))
@@ -4191,8 +4264,9 @@ class VoiceAssistant:
             self.refresher.start()
             self.speech.say(self.s.ready_text)
             print("Höre zu ... (Strg+C beendet)")
-            while True:
+            while self.exit_code is None:
                 self._maintenance()
+                self._guard()
                 if self.sleep.active():
                     self._sleep_step()
                     continue
@@ -4201,6 +4275,27 @@ class VoiceAssistant:
             pass
         finally:
             self.close()
+        if self.exit_code:
+            print("Beende mit Code {} (Neustart durch systemd)".format(
+                self.exit_code))
+            sys.exit(self.exit_code)
+
+    def _guard(self):
+        """Selbstschutz prüfen; Neustart nur in Ruhe (kein Fenster, kein
+        Klingeln) und nur als Dienst."""
+        if self.session.listening or self.alarm.ringing:
+            return
+        reason = self.guard.reason()
+        if not reason:
+            return
+        if not ServiceConsole.is_service():
+            if not self.guard.warned:
+                print("!! Selbstschutz: {} – kein Dienst, kein Neustart"
+                      .format(reason))
+                self.guard.warned = True
+            return
+        print("!! Selbstschutz: {} – Dienst startet neu".format(reason))
+        self.request_exit(self.RESTART_CODE)
 
     def close(self):
         """Räumt auf – auch nach einem Fehler mitten im Aufbau."""

@@ -63,6 +63,7 @@ Raspbian 10 (Buster, 32 Bit, Python 3.7).
 | `wecker <stunde> uhr [<minute>]` (5er-Schritte), `wecker status`, `wecker aus` | Wecker, übersteht Neustart; optional Radio statt Klingeln (`alarm_clock.radio`) |
 | `sonnenaufgang`, `sonnenuntergang` | offline berechnet für den Heimatort |
 | `nachrichten` | neueste „tagesschau in 100 Sekunden“ (Feed in `news.feed` änderbar) |
+| `programm neu starten`, `system neu starten` | nach Rückfrage („ja neustarten“): Dienst bzw. Pi neu starten |
 | `hallo`, `guten morgen/tag/abend` | Begrüßung, „guten …“ passend zur Uhrzeit |
 | `schlafe [für] <n> minuten` (1–60), `schlafe` (10 min) | Mikrofon für die Zeit physisch aus; früher wecken nur per Neustart |
 | `wetter <ort> [morgen\|übermorgen]`, z. B. `wetter dessau morgen` | Wetter (Open-Meteo), immer mit Ort |
@@ -216,6 +217,12 @@ als Log öffnen, dann eines zum Arbeiten. Mit
 `"debug": false` in `config.json` und `sudo systemctl restart
 audiopi-voice` gibt es gar keine Ausgaben. Von Hand gestartet gibt es die
 Ausgaben immer direkt im Terminal.
+
+**Selbstschutz:** Sinkt der freie RAM über 60 s unter `guard_min_mb`
+(30 MB) oder fällt Piper in 10 Minuten dreimal aus, startet sich der Dienst
+in einer Ruhephase selbst neu (`auto_restart: false` schaltet das ab). Der
+Installer legt dazu `/etc/sudoers.d/audiopi-voice` an – der Dienst-Benutzer
+darf damit ohne Passwort nur `/sbin/reboot` (für „system neu starten“).
 
 Bei einem Absturz startet der Dienst nach 10 s neu. Eine zweite Instanz
 (z. B. von Hand gestartet, während der Dienst läuft) beendet sich sofort mit

@@ -9,6 +9,10 @@ set -e
 
 SERVICE=audiopi-voice
 UNIT="${UNIT_DIR:-/etc/systemd/system}/$SERVICE.service"
+# Eng begrenzte sudo-Regel: der Dienst darf nur neu starten (Sprachbefehl
+# "system neu starten"), sonst nichts
+SUDOERS="${SUDOERS_DIR:-/etc/sudoers.d}/$SERVICE"
+REBOOT=/sbin/reboot
 
 if [ "$(id -u)" -ne 0 ]; then
     echo "Bitte mit sudo ausführen: sudo $0 $*"
@@ -17,7 +21,7 @@ fi
 
 if [ "$1" = "--uninstall" ]; then
     systemctl disable --now "$SERVICE" 2>/dev/null || true
-    rm -f "$UNIT"
+    rm -f "$UNIT" "$SUDOERS"
     systemctl daemon-reload
     echo "Dienst $SERVICE entfernt."
     exit 0
@@ -74,6 +78,17 @@ TimeoutStopSec=15
 [Install]
 WantedBy=multi-user.target
 EOF
+
+# sudo-Regel nur für den Neustart; vor dem Aktivieren mit visudo prüfen
+TMP_SUDO=$(mktemp)
+echo "$RUN_USER ALL=(root) NOPASSWD: $REBOOT" > "$TMP_SUDO"
+if command -v visudo >/dev/null && visudo -cf "$TMP_SUDO" >/dev/null; then
+    install -m 0440 "$TMP_SUDO" "$SUDOERS"
+    echo "sudo-Regel: $RUN_USER darf $REBOOT ($SUDOERS)"
+else
+    echo "!! sudo-Regel nicht geprüft/angelegt – 'system neu starten' geht nicht"
+fi
+rm -f "$TMP_SUDO"
 
 systemctl daemon-reload
 systemctl enable --now "$SERVICE"
