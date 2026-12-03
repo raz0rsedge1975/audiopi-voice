@@ -170,6 +170,20 @@ sudo systemctl restart audiopi-voice
 Die Sicherung liegt auf derselben microSD – sie schützt vor Bedienfehlern
 und kaputten Dateien, nicht vor einer defekten Karte.
 
+### microSD schonen (`tools/sd-protect.sh`)
+
+Fragt jeden Schritt einzeln ab, alles mit `--undo` rückgängig zu machen;
+`--status` zeigt den Zustand, `--dry-run` ändert nichts. RAM-Verbrauch ist
+fest begrenzt (für ~500 MB RAM ausgelegt).
+
+| Schritt | Wirkung | Preis |
+|---|---|---|
+| journald nur im RAM (max. 16 MB) | keine Journal-Schreibzugriffe | Logs weg nach Neustart |
+| rsyslog aus | größter Dauerschreiber weg | Logs nur per `journalctl` |
+| apt-daily/-upgrade, man-db aus | keine täglichen Paketlisten | Updates von Hand |
+| `/tmp` im RAM (max. 32 MB) | auch Piper-Zwischendateien | Neustart nötig |
+| `/` mit `noatime,commit=60` | Schreiben gebündelt | bis 60 s Verlust bei Stromausfall, Neustart nötig |
+
 ### Als Dienst (Autostart)
 
 ```bash
