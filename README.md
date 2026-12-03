@@ -151,6 +151,25 @@ Status abfragen geht immer. Änderungen gelten ohne Neustart. Unbekannter
 Wert = `blocked`; ist die Datei kein gültiges JSON, wird nicht geschaltet
 und die Datei nicht überschrieben.
 
+### Sicherung der Konfiguration
+
+`config.json`, `skills.json` und `switch_locks.json` werden beim Start und
+vor jeder automatischen Änderung nach `backup/` gesichert – nur wenn sich
+der Inhalt geändert hat, je Datei die letzten 10 Fassungen. Ist
+`config.json` beim Start kein gültiges JSON, wird die letzte gültige
+Sicherung genutzt (die Datei selbst bleibt unverändert); bei
+`switch_locks.json` bewusst nicht (Schalten bleibt gesperrt).
+
+```bash
+./tools/config-restore.sh                      # Sicherungen auflisten
+./tools/config-restore.sh switch_locks.json    # neueste gültige zurück
+./tools/config-restore.sh config.json 2026-12-03_175712
+sudo systemctl restart audiopi-voice
+```
+
+Die Sicherung liegt auf derselben microSD – sie schützt vor Bedienfehlern
+und kaputten Dateien, nicht vor einer defekten Karte.
+
 ### Als Dienst (Autostart)
 
 ```bash

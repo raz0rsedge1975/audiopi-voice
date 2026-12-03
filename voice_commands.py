@@ -1662,6 +1662,7 @@ class SkillContext:
         self._confirm, self._grammar_changed = confirm, grammar_changed
         self._network_ok = network_ok
         self.vocabulary = None          # Wortschatz (für Namensprüfungen)
+        self.backup = getattr(settings, "backup", None)
         self.speech, self.tones, self.volume = speech, tones, volume
         self.player, self.cache, self.base_dir = player, cache, base_dir
         self._stats = stats
@@ -3543,6 +3544,80 @@ class InstanceLock:
             self.file = None
 
 
+class ConfigBackup:
+    """Lokale Sicherung der selbst gepflegten Konfigurationsdateien.
+
+    Je Datei bleiben die letzten `keep` unterschiedlichen Fassungen in
+    backup/ (name.JJJJ-MM-TT_HHMMSS). Gesichert wird nur, wenn sich der
+    Inhalt seit der letzten Sicherung geändert hat (schont die microSD)."""
+
+    def __init__(self, folder, keep=10):
+        self.folder, self.keep = folder, keep
+
+    def _versions(self, name):
+        """Sicherungen einer Datei, neueste zuerst."""
+        try:
+            files = os.listdir(self.folder)
+        except OSError:
+            return []
+        prefix = name + "."
+        return sorted((os.path.join(self.folder, f) for f in files
+                       if f.startswith(prefix)
+                       and not f.endswith(".part")), reverse=True)
+
+    @staticmethod
+    def _read(path):
+        try:
+            with open(path, "rb") as f:
+                return f.read()
+        except OSError:
+            return None
+
+    def snapshot(self, path):
+        """Aktuelle Fassung sichern, falls neu. True = gesichert."""
+        data = self._read(path)
+        if data is None:
+            return False
+        name = os.path.basename(path)
+        versions = self._versions(name)
+        if versions and self._read(versions[0]) == data:
+            return False
+        try:
+            os.makedirs(self.folder, exist_ok=True)
+            base = os.path.join(self.folder, "{}.{}".format(
+                name, time.strftime("%Y-%m-%d_%H%M%S")))
+            target, n = base, 2
+            while os.path.exists(target):        # gleiche Sekunde
+                target, n = "{}-{}".format(base, n), n + 1
+            with open(target + ".part", "wb") as f:
+                f.write(data)
+            os.replace(target + ".part", target)
+        except OSError as e:
+            print("  Sicherung von {} fehlgeschlagen: {}".format(name, e))
+            return False
+        for old in self._versions(name)[self.keep:]:
+            try:
+                os.remove(old)
+            except OSError:
+                pass
+        return True
+
+    def snapshot_all(self, paths):
+        saved = [os.path.basename(p) for p in paths if self.snapshot(p)]
+        if saved:
+            print("  Sicherung: {}".format(", ".join(saved)))
+
+    def latest_valid(self, name):
+        """(pfad, daten) der neuesten Sicherung mit gültigem JSON."""
+        for path in self._versions(name):
+            try:
+                with open(path, encoding="utf-8") as f:
+                    return path, json.load(f)
+            except (OSError, ValueError):
+                continue
+        return None, None
+
+
 class Settings:
     """Alle Einstellungen: Standardwerte, überschreibbar per config.json.
 
@@ -3605,7 +3680,12 @@ class Settings:
         for key, value in self.DEFAULTS.items():
             setattr(self, key, value)
         self.config_path = self.path(config_file)
+        self.backup = ConfigBackup(self.path(
+            self.DEFAULTS.get("backup_dir", "backup")))
         self._load()
+        self.backup.snapshot_all([self.config_path,
+                                  self.path(self.skills_config),
+                                  self.path("switch_locks.json")])
 
     def _load(self):
         if not os.path.isfile(self.config_path):
@@ -3615,9 +3695,22 @@ class Settings:
             with open(self.config_path, encoding="utf-8") as f:
                 data = json.load(f)
         except (OSError, ValueError) as e:
-            print("!!! {} fehlerhaft ({}), nutze Standardwerte".format(
-                self.config_path, e))
+            path, data = self.backup.latest_valid(
+                os.path.basename(self.config_path))
+            if data is None:
+                print("!!! {} fehlerhaft ({}), nutze Standardwerte".format(
+                    self.config_path, e))
+                return
+            print("!!! {} fehlerhaft ({}) – nutze Sicherung {} (Datei "
+                  "bleibt unverändert)".format(self.config_path, e,
+                                               os.path.basename(path)))
+            self._apply(data)
             return
+        self._apply(data)
+        print("Konfiguration: {}".format(self.config_path))
+        self._add_missing(data)
+
+    def _apply(self, data):
         for key, value in data.items():
             if key.startswith("_"):
                 continue
@@ -3626,8 +3719,6 @@ class Settings:
                       .format(key))
                 continue
             setattr(self, key, value)
-        print("Konfiguration: {}".format(self.config_path))
-        self._add_missing(data)
 
     def _add_missing(self, data):
         """Neue Einstellungen mit Standardwert ans Ende der vorhandenen
@@ -3638,6 +3729,7 @@ class Settings:
             return
         for key in missing:
             data[key] = self.DEFAULTS[key]
+        self.backup.snapshot(self.config_path)       # vorige Fassung
         tmp = self.config_path + ".part"
         try:
             with open(tmp, "w", encoding="utf-8") as f:

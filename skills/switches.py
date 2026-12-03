@@ -303,8 +303,8 @@ class SwitchLocks:
              "blocked": "gesperrt"}
     NOTE = "mode: switchable | on_only | off_only | blocked"
 
-    def __init__(self, path):
-        self.path = path
+    def __init__(self, path, backup=None):
+        self.path, self.backup = path, backup
         self.data, self.error, self.mtime = None, None, None
 
     def _mtime(self):
@@ -391,6 +391,8 @@ class SwitchLocks:
         if exists and not (added or renamed or missing):
             self._summary(switches)
             return
+        if exists and self.backup:
+            self.backup.snapshot(self.path)          # vorige Fassung
         tmp = self.path + ".part"
         try:
             with open(tmp, "w", encoding="utf-8") as f:
@@ -650,7 +652,7 @@ class SwitchSkill(Skill):
             cfg.get("cache", "switches_cache.json")))
         self.states = SwitchStates(cfg.get("state_timeout", 3))
         self.locks = SwitchLocks(self.ctx.path(
-            cfg.get("locks", "switch_locks.json")))
+            cfg.get("locks", "switch_locks.json")), self.ctx.backup)
         self.control = SwitchControl(self, self.locks, timeout,
                                      float(cfg.get("confirm_timeout", 8)))
         self.refresh = float(cfg.get("refresh", 600))

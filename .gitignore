@@ -23,3 +23,4 @@ __pycache__/
 # Sperrdatei gegen doppelte Instanzen
 .voice.lock
 switch_locks.json
+backup/
