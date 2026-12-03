@@ -703,6 +703,61 @@ def keep_pace(original, text):
     return Paced(text) if isinstance(original, Paced) else text
 
 
+class BargeIn:
+    """Ansage unterbrechen: Während eine Ansage läuft, hört ein kleiner
+    zweiter Erkenner (nur "stopp"/"stop", auch mit Wake-Word) am Mikrofon
+    mit. Wird "stopp" mit Sicherheit >= min_conf erkannt (gegen das eigene
+    Echo aus dem Lautsprecher), endet die Ansage sofort und on_stop läuft
+    (wie "stopp": alles beenden)."""
+
+    WORDS = ("stopp", "stop")
+
+    def __init__(self, model, wake="computer", min_conf=0.9, rate=16000):
+        phrases = list(self.WORDS) + ["{} {}".format(wake, w)
+                                      for w in self.WORDS] + ["[unk]"]
+        self.rec = KaldiRecognizer(model, rate, json.dumps(phrases))
+        self.rec.SetWords(True)
+        self.min_conf = min_conf
+        self.audio, self.on_stop = None, None
+
+    def _hit(self, result):
+        return any(w in result.split() for w in self.WORDS)
+
+    def watch(self, proc):
+        """Bis proc (aplay) endet mithören. True = per "stopp" beendet."""
+        audio = self.audio
+        if audio is None or audio.paused or \
+                threading.current_thread() is not threading.main_thread():
+            proc.wait()
+            return False
+        self.rec.Reset()
+        while proc.poll() is None:
+            data = audio.read()
+            if self.rec.AcceptWaveform(data):
+                result = json.loads(self.rec.Result())
+            else:
+                partial = json.loads(self.rec.PartialResult())
+                if not self._hit(partial.get("partial", "")):
+                    continue
+                result = json.loads(self.rec.FinalResult())
+            if not self._hit(result.get("text", "")):
+                continue
+            conf = max([w.get("conf", 0.0) for w in result.get("result", [])
+                        if w.get("word") in self.WORDS] or [0.0])
+            if conf < self.min_conf:
+                print("  stopp während Ansage verworfen (conf={:.2f})".format(
+                    conf))
+                self.rec.Reset()
+                continue
+            print("  Ansage unterbrochen (stopp, conf={:.2f})".format(conf))
+            if proc.poll() is None:
+                proc.terminate()
+            if self.on_stop:
+                self.on_stop()
+            return True
+        return False
+
+
 class SpeechCommon:
     """Gemeinsames aller Sprachausgaben: Warte-Ansage und Schutz für
     Einzelwörter (Piper spricht ein nacktes "Hallo"/"Moment" unverständlich
@@ -710,6 +765,21 @@ class SpeechCommon:
 
     wait_text = "Einen Moment, bitte."
     END = (".", "!", "?", ":", ";", ",")
+    barge = None                     # BargeIn: Ansage per "stopp" beenden
+
+    def set_barge_in(self, barge):
+        self.barge = barge
+        fallback = getattr(self, "fallback", None)
+        if fallback is not None and fallback is not self:
+            fallback.barge = barge
+
+    def _wait_play(self, proc):
+        """Auf aplay warten – mit Mithören auf "stopp", falls aktiv.
+        True = unterbrochen."""
+        if self.barge:
+            return self.barge.watch(proc)
+        proc.wait()
+        return False
 
     def set_wait_text(self, text):
         self.wait_text = text or self.wait_text
@@ -753,7 +823,8 @@ class SpeechOutput(SpeechCommon):
         tts.stdout.close()
         tts.stdin.write(text.encode("utf-8"))
         tts.stdin.close()
-        play.wait()
+        if self._wait_play(play) and tts.poll() is None:
+            tts.terminate()
         tts.wait()
 
     def say_parts(self, parts):
@@ -964,7 +1035,8 @@ class PiperSpeech(SpeechCommon):
             return
         self.play_proc = subprocess.Popen(["aplay", "-q", "-D", self.device,
                                            path])
-        self.play_proc.wait()
+        if self._wait_play(self.play_proc):
+            self.abort = True            # restliche Sätze überspringen
         self.play_proc = None
 
     def stop(self):
@@ -3929,6 +4001,8 @@ class Settings:
         # tägliche Ruhezeit: listen false = wie "schlafe" (Mikrofon aus,
         # keine Ansagen); Wecker und Timer klingeln trotzdem; null = aus
         "quiet_hours": {"from": "00:00", "to": "05:00", "listen": False},
+        "barge_in": True,          # Ansagen mit "stopp" unterbrechen
+        "barge_in_conf": 0.9,      # Mindestsicherheit (gegen eigenes Echo)
         "sleep_default": 10,       # min für "schlafe" ohne Zeitangabe
         "ready_text": "Initialisierung abgeschlossen, ich bin empfangsbereit.",
         # Als Dienst: true = Ausgaben auf den Terminals des angemeldeten
@@ -4337,6 +4411,11 @@ class VoiceAssistant:
                 device_index=index, channels=channels,
                 chunk=max(400, int(16000 * float(self.s.audio_chunk))))
             self._new_recognizer()
+            if self.s.barge_in:
+                barge = BargeIn(self.model, self.s.wake_word,
+                                float(self.s.barge_in_conf))
+                barge.audio, barge.on_stop = self.audio, self.stop_all
+                self.speech.set_barge_in(barge)
             self.refresher.start()
             if not self.quiet.silent():       # nachts kein Bereit-Text
                 self.speech.say(self.s.ready_text)

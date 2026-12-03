@@ -53,7 +53,7 @@ Raspbian 10 (Buster, 32 Bit, Python 3.7).
 | `<ort> <messwert>`, z. B. `sensor garage temperatur` | Sensorwert |
 | `sensoren aktualisieren` / `sensoren suchen` | Observer neu abfragen / Netz durchsuchen |
 | `lauter`, `leiser`, `lautstärke eins … zehn`, `lautstärke` | Lautstärke |
-| `stopp` | beendet alles, was gerade läuft |
+| `stopp` | beendet alles, was gerade läuft – auch mitten in einer Ansage (ohne Wake-Word; `barge_in`, Mindestsicherheit `barge_in_conf` gegen das eigene Echo) |
 | `liste schalter`, `liste schalter an\|aus` | Shelly-Schalter mit Zustand bzw. nur die an/aus |
 | `<schalter> an\|aus\|umschalten` | schaltet nach Sicherheitsrückfrage („Zum Einschalten sag: ja einschalten“), Zustand vorher und nachher wird angesagt |
 | `<schalter> status` | Zustand ansagen |
