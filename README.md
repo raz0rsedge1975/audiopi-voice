@@ -58,6 +58,11 @@ Raspbian 10 (Buster, 32 Bit, Python 3.7).
 | `<schalter> an\|aus\|umschalten` | schaltet nach Sicherheitsrückfrage („Zum Einschalten sag: ja einschalten“), Zustand vorher und nachher wird angesagt |
 | `<schalter> status` | Zustand ansagen |
 | `schalter suchen` | Netz neu durchsuchen, neue/weggefallene Schalter ansagen |
+| `wie spät ist es`, `welcher tag ist heute` | Uhrzeit, Datum |
+| `timer [für] <n> minuten` (1–60), `timer status`, `timer abbrechen` | Timer; klingelt bis `stopp` (max. 60 s) |
+| `wecker <stunde> uhr [<minute>]` (5er-Schritte), `wecker status`, `wecker aus` | Wecker, übersteht Neustart; optional Radio statt Klingeln (`alarm_clock.radio`) |
+| `sonnenaufgang`, `sonnenuntergang` | offline berechnet für den Heimatort |
+| `nachrichten` | neueste „tagesschau in 100 Sekunden“ (Feed in `news.feed` änderbar) |
 | `hallo`, `guten morgen/tag/abend` | Begrüßung, „guten …“ passend zur Uhrzeit |
 | `schlafe [für] <n> minuten` (1–60), `schlafe` (10 min) | Mikrofon für die Zeit physisch aus; früher wecken nur per Neustart |
 | `wetter <ort> [morgen\|übermorgen]`, z. B. `wetter dessau morgen` | Wetter (Open-Meteo), immer mit Ort |
@@ -288,6 +293,9 @@ Stimmen und Binaries sind nicht Teil dieses Repositories.
 - **Übersetzungen: [Wikidata](https://www.wikidata.org/)**, CC0.
 - **Radio: [radio.garden](https://radio.garden/)** – inoffizielle,
   undokumentierte Schnittstelle; es gelten deren Nutzungsbedingungen.
+- **Nachrichten: [tagesschau in 100 Sekunden](https://www.tagesschau.de/)**
+  (ARD-aktuell) – öffentlicher Podcast-Feed, wird nur abgespielt, nicht
+  gespeichert.
 
 ## Lizenz
 

@@ -64,6 +64,39 @@ class SpokenText:
         unit = "ein" if ones == 1 else cls.DIGIT_WORDS[ones]
         return "{}und{}".format(unit, cls.TENS[tens])
 
+    ORDINAL_SPECIAL = {1: "erste", 3: "dritte", 7: "siebte", 8: "achte"}
+    WEEKDAYS = ("Montag", "Dienstag", "Mittwoch", "Donnerstag", "Freitag",
+                "Samstag", "Sonntag")
+    MONTHS = ("Januar", "Februar", "März", "April", "Mai", "Juni", "Juli",
+              "August", "September", "Oktober", "November", "Dezember")
+
+    @classmethod
+    def ordinal(cls, n):
+        """Ordnungszahl (Nominativ, mit Artikel "der"): 3 -> "dritte",
+        21 -> "einundzwanzigste"."""
+        n = int(n)
+        if n in cls.ORDINAL_SPECIAL:
+            return cls.ORDINAL_SPECIAL[n]
+        return cls.number_word(n) + ("te" if n < 20 else "ste")
+
+    @classmethod
+    def clock(cls, hour, minute=0):
+        """Uhrzeit gesprochen: (8, 15) -> "acht Uhr fünfzehn",
+        (1, 0) -> "ein Uhr"."""
+        h = "ein" if int(hour) == 1 else cls.number_word(int(hour))
+        text = "{} Uhr".format(h)
+        if minute:
+            text += " " + cls.number_word(int(minute))
+        return text
+
+    @classmethod
+    def date(cls, t=None):
+        """ "Donnerstag, der dritte Dezember" für time.struct_time."""
+        t = t or time.localtime()
+        return "{}, der {} {}".format(cls.WEEKDAYS[t.tm_wday],
+                                      cls.ordinal(t.tm_mday),
+                                      cls.MONTHS[t.tm_mon - 1])
+
     @classmethod
     def digits_to_words(cls, text):
         """Freistehende Zahlen als Wörter (Vosk kennt keine Ziffern):
@@ -1137,6 +1170,8 @@ class ToneFeedback:
     TONES = {
         "start": [(880, 0.09), (1320, 0.12)],   # aufsteigend: hört zu
         "stop": [(660, 0.09), (440, 0.14)],     # absteigend: Fenster zu
+        "alarm": [(988, 0.15), (0, 0.08), (988, 0.15), (0, 0.08),
+                  (988, 0.15)],                  # dreifach: Timer/Wecker
     }
 
     def __init__(self, device="default", volume=0.4, rate=16000):
@@ -1595,6 +1630,104 @@ class AudioPlayer:
             pass
 
 
+class NoticeQueue:
+    """Ansagen aus Hintergrund-Threads (Timer, Wecker, ...) – ausgeführt in
+    der Hauptschleife, wenn gerade niemand spricht und kein Fenster offen
+    ist. So kollidieren sie nie mit anderen Ansagen; laufende Wiedergabe
+    wird dafür kurz angehalten."""
+
+    def __init__(self, player=None):
+        self.player = player
+        self.items = queue.Queue()
+
+    def add(self, func):
+        self.items.put(func)
+
+    def run_pending(self):
+        """Hauptthread. True = es wurde etwas angesagt."""
+        ran = False
+        while True:
+            try:
+                func = self.items.get_nowait()
+            except queue.Empty:
+                return ran
+            if self.player:
+                self.player.suspend()
+            try:
+                func()
+            except Exception as e:
+                print("  Ansage fehlgeschlagen: {}".format(e))
+            finally:
+                if self.player:
+                    self.player.resume()
+            ran = True
+
+
+class AlarmBell:
+    """Klingeln für Timer und Wecker: Dreifachton, alle paar Sekunden, mit
+    Ansage (erste und jede dritte Runde). Endet mit "stopp" oder nach
+    max_seconds – im Schlaf-Modus hört das Mikrofon nichts, dann endet es
+    von selbst."""
+
+    INTERVAL = 4.0                   # s zwischen zwei Runden
+
+    def __init__(self, tones, speech, player=None):
+        self.tones, self.speech, self.player = tones, speech, player
+        self.text, self.until, self.next, self.round = None, 0, 0, 0
+        self.on_end = None
+
+    @property
+    def ringing(self):
+        return self.text is not None
+
+    def start(self, text, max_seconds=60, on_end=None):
+        if self.player:
+            self.player.suspend()
+        self.text, self.on_end = text, on_end
+        self.until = time.time() + max_seconds
+        self.next, self.round = 0, 0
+        print("  Alarm: {} (max. {} s)".format(text, max_seconds))
+
+    def step(self):
+        """Hauptthread, jede Runde der Hauptschleife. True = Ton gespielt."""
+        if not self.ringing:
+            return False
+        now = time.time()
+        if now >= self.until:
+            print("  Alarm beendet (Zeit abgelaufen)")
+            self._end()
+            return False
+        if now < self.next:
+            return False
+        self.tones.play("alarm")
+        if self.round % 3 == 0:
+            self.speech.say(self.text)
+        self.round += 1
+        self.next = time.time() + self.INTERVAL
+        return True
+
+    def stop(self):
+        """Für StopController: Name, wenn geklingelt wurde."""
+        if not self.ringing:
+            return None
+        self._end(quiet=True)
+        return "Alarm"
+
+    def _end(self, quiet=False):
+        """quiet (per "stopp"): kein Nachlauf, Wiedergabe bleibt aus."""
+        on_end, self.on_end, self.text = self.on_end, None, None
+        if quiet:
+            return
+        if on_end:
+            try:
+                on_end()
+                return
+            except Exception as e:
+                print("  Alarm-Nachlauf fehlgeschlagen: {}".format(e))
+        if self.player:
+            self.player.resume()
+
+
 class StopController:
     """Zentrales "stopp": beendet alles, was gerade läuft.
 
@@ -1656,17 +1789,37 @@ class SkillContext:
     def __init__(self, speech, tones, volume, player, cache, base_dir,
                  stats=None, shellys=None, sleep=None, settings=None,
                  search=None, confirm=None, grammar_changed=None,
-                 network_ok=None):
+                 network_ok=None, notices=None, alarm=None):
         self.sleep, self.settings = sleep, settings
         self._search = search
         self._confirm, self._grammar_changed = confirm, grammar_changed
         self._network_ok = network_ok
+        self._notices, self._alarm = notices, alarm
         self.vocabulary = None          # Wortschatz (für Namensprüfungen)
         self.backup = getattr(settings, "backup", None)
         self.speech, self.tones, self.volume = speech, tones, volume
         self.player, self.cache, self.base_dir = player, cache, base_dir
         self._stats = stats
         self._shellys = shellys
+
+    _skill_configs = None
+
+    def skill_config(self, name):
+        """Konfiguration eines anderen Skills aus skills.json (nur lesen),
+        z. B. die Koordinaten des Heimatorts aus "weather"."""
+        return dict((self._skill_configs or {}).get(name) or {})
+
+    def announce(self, func):
+        """Ansage aus einem Hintergrund-Thread anmelden; func läuft in der
+        Hauptschleife, sobald Ruhe ist (z. B. lambda: speech.say(...))."""
+        if self._notices:
+            self._notices.add(func)
+
+    def ring(self, text, max_seconds=60, on_end=None):
+        """Klingeln starten (Timer/Wecker) – aus der Hauptschleife oder per
+        announce(lambda: ctx.ring(...)). on_end läuft danach (z. B. Radio)."""
+        if self._alarm:
+            self._alarm.start(text, max_seconds, on_end)
 
     def network_ok(self):
         """False, wenn das System gerade kein Netz hat (rote LED)."""
@@ -1762,6 +1915,7 @@ class SkillManager:
     def __init__(self, ctx, skills_dir, config_path):
         self.ctx, self.skills_dir = ctx, skills_dir
         self.config = self._read_config(config_path)
+        ctx._skill_configs = self.config
         self.skills = []
         self.disabled = []          # Namen
         self.failed = []            # (Name, Grund)
@@ -2775,7 +2929,7 @@ class CommandDispatcher:
         key = self._key(phrase)
         other = self.keys.get(key, phrase)
         if key in self.keys and other != phrase:
-            if warn and other is not None:
+            if warn and self.verbose and other is not None:
                 print('  Warnung: "{}" und "{}" haben dieselben Wörter, '
                       "nur exakte Reihenfolge gilt".format(other, phrase))
             self.keys[key] = None
@@ -3860,7 +4014,10 @@ class VoiceAssistant:
                                     step=s.volume_step, minimum=s.volume_min)
         self.volume.register(self.dispatcher)
         self.player = AudioPlayer(volume=s.music_volume)
+        self.notices = NoticeQueue(self.player)
+        self.alarm = AlarmBell(self.tones, self.speech, self.player)
         self.stopper = StopController()
+        self.stopper.register("Alarm", self.alarm.stop)
         self.stopper.register("Wiedergabe", self.player.stop)
         self.stopper.register("Sprachausgabe",
                               getattr(self.speech, "stop", lambda: None))
@@ -3879,7 +4036,8 @@ class VoiceAssistant:
                            confirm=lambda *a: self.session.confirm(*a),
                            grammar_changed=self._mark_grammar,
                            network_ok=lambda: self.status.state !=
-                           SystemStatus.NO_NETWORK)
+                           SystemStatus.NO_NETWORK,
+                           notices=self.notices, alarm=self.alarm)
         ctx.vocabulary = self.dispatcher.vocabulary
         self.skills = SkillManager(ctx, s.path(s.skills_dir),
                                    s.path(s.skills_config))
@@ -3949,6 +4107,11 @@ class VoiceAssistant:
 
     def _maintenance(self):
         """Hintergrund-Ergebnisse übernehmen (nur im Ruhezustand)."""
+        if self.alarm.step() and not self.audio.paused:
+            self._clear()                 # Alarmton nicht als Wort erkennen
+        if not self.session.listening and self.notices.run_pending() \
+                and not self.audio.paused:
+            self._clear()
         if not self.session.listening:
             self.refresher.poll()
             self.skills.poll()

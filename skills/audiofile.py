@@ -12,7 +12,7 @@ Wikimedia Commons.
 skills.json:
     "audiofile": {
         "folder": "audio",
-        "contact": "deine@mail.de",                 # für Wikimedia (User-Agent)
+        "contact": "",          # für Wikimedia (User-Agent); leer = Projekt-URL
         "commons": {"katze": "cat meow"},           # optional: feste Suchbegriffe
         "files":   {"katze abspielen": "0436.wav"}, # optional: feste Dateien
         "max_mb": 5
@@ -20,7 +20,8 @@ skills.json:
 """
 import os
 import re
-from urllib.parse import urlparse
+import time
+from urllib.parse import urlparse, urlunparse
 
 import requests
 
@@ -31,20 +32,55 @@ PRONUNCIATION = re.compile(r"^File:([a-z]{2,3}(-[a-z]{2,4})?-|LL-Q\d+)",
                            re.I)
 
 
+PROJECT_URL = "https://github.com/raz0rsedge1975/audiopi-voice"
+
+
+class Throttled(Exception):
+    """Wikimedia drosselt gerade (HTTP 429), auch nach erneutem Versuch."""
+
+
 class WikiClient:
     """Gemeinsame HTTP-Basis für Wikimedia-Dienste (User-Agent-Pflicht)."""
 
-    def __init__(self, contact, timeout=15):
-        self.headers = {"User-Agent": "voice_commands/1.0 (Raspberry Pi "
-                        "Sprachsteuerung; Kontakt: {}) python-requests"
-                        .format(contact or "nicht angegeben")}
+    MAX_WAIT = 10        # s: längere Retry-After-Zeiten nicht abwarten
+
+    def __init__(self, contact, timeout=15, notify=None):
+        # User-Agent-Richtlinie: Name/Version + Kontakt (URL oder E-Mail)
+        self.headers = {"User-Agent": "audiopi-voice/1.0 ({})".format(
+            contact or PROJECT_URL)}
         self.timeout = timeout
+        self.notify = notify             # Warte-Ansage vor erneutem Versuch
+
+    def request(self, url, **kwargs):
+        """GET mit einem erneuten Versuch bei 429 (Retry-After <= MAX_WAIT).
+        Löst Throttled aus, wenn Wikimedia weiter drosselt."""
+        for attempt in (1, 2):
+            r = requests.get(url, headers=self.headers,
+                             timeout=self.timeout, **kwargs)
+            if r.status_code != 429:
+                r.raise_for_status()
+                return r
+            wait = self._retry_after(r)
+            r.close()
+            print("  Wikimedia drosselt (429), Retry-After {}".format(
+                "{:.0f} s".format(wait) if wait is not None else "-"))
+            if attempt == 2 or wait is None or wait > self.MAX_WAIT:
+                raise Throttled()
+            if self.notify:
+                self.notify()
+            time.sleep(max(1.0, wait))
+        raise Throttled()
+
+    @staticmethod
+    def _retry_after(response):
+        value = response.headers.get("Retry-After", "")
+        try:
+            return float(value)
+        except ValueError:
+            return None
 
     def get(self, url, **params):
-        r = requests.get(url, params=params, headers=self.headers,
-                         timeout=self.timeout)
-        r.raise_for_status()
-        return r.json()
+        return self.request(url, params=params).json()
 
 
 class WikidataTranslator:
@@ -127,11 +163,15 @@ class CommonsAudio:
             if reasons else ""))
         return None
 
+    @staticmethod
+    def clean_url(url):
+        """Download-Adresse ohne ?utm_source=... (Tracking-Anhang)."""
+        return urlunparse(urlparse(url)._replace(query="", fragment=""))
+
     def download(self, hit, target):
         tmp = target + ".part"
-        with requests.get(hit["url"], headers=self.client.headers,
-                          stream=True, timeout=self.client.timeout) as r:
-            r.raise_for_status()
+        with self.client.request(self.clean_url(hit["url"]),
+                                 stream=True) as r:
             with open(tmp, "wb") as f:
                 for chunk in r.iter_content(65536):
                     f.write(chunk)
@@ -150,7 +190,8 @@ class AudioFileSkill(Skill):  # noqa: F821  (Skill stellt der SkillManager)
     def setup(self):
         self.folder = self.ctx.path(self.config.get("folder", "audio"))
         os.makedirs(self.folder, exist_ok=True)
-        client = WikiClient(self.config.get("contact"))
+        client = WikiClient(self.config.get("contact"),
+                            notify=self.ctx.speech.say_wait)
         self.commons = CommonsAudio(
             client, int(self.config.get("max_mb", 5) * 1024 * 1024))
         self.translator = WikidataTranslator(client)
@@ -199,6 +240,8 @@ class AudioFileSkill(Skill):  # noqa: F821  (Skill stellt der SkillManager)
         return queries
 
     def _fetch(self, name):
+        """Pfad der geladenen Datei; None = nichts gefunden;
+        "throttled" = Wikimedia drosselt gerade."""
         self.ctx.speech.say("Moment, ich suche {}".format(name))
         try:
             for query in self._queries(name):
@@ -211,6 +254,8 @@ class AudioFileSkill(Skill):  # noqa: F821  (Skill stellt der SkillManager)
                         os.path.basename(target), hit["license"],
                         hit["artist"].strip()))
                     return target
+        except Throttled:
+            return "throttled"
         except (requests.RequestException, OSError, ValueError) as e:
             print("  audiofile: Suche/Download fehlgeschlagen: {}".format(e))
         return None
@@ -219,6 +264,10 @@ class AudioFileSkill(Skill):  # noqa: F821  (Skill stellt der SkillManager)
     def play(self, name):
         name = self.spoken(name)
         path = self._find(name) or self._fetch(name)
+        if path == "throttled":
+            self.ctx.speech.say("Wikimedia lässt gerade keine Downloads zu, "
+                                "versuch es später noch einmal.")
+            return True
         if not path:
             self.ctx.speech.say("Ich habe nichts für {} gefunden".format(name))
             return True          # Befehl wurde verstanden und beantwortet
