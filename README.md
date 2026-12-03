@@ -3,11 +3,13 @@
 Offline-Sprachassistent für den Raspberry Pi: Wake-Word **„computer“**,
 Spracherkennung mit [Vosk](https://alphacephei.com/vosk/), Sprachausgabe mit
 [Piper](https://github.com/OHF-Voice/piper1-gpl) (Rückfall: espeak-ng).
-Liest BTHome-Sensoren über Shelly-BLE-Observer, spielt Radio und Audiodateien
-und ist über Skills erweiterbar.
+Liest BTHome-Sensoren über Shelly-BLE-Observer, schaltet Shelly-Schalter
+(mit Sicherheitsrückfrage und Sperrliste), hat Timer, Wecker, Wetter, Radio,
+Nachrichten, Wikipedia und ist über Skills erweiterbar.
 
-Entwickelt auf einem Raspberry Pi mit ReSpeaker/seeed 2-Mic HAT unter
-Raspbian 10 (Buster, 32 Bit, Python 3.7).
+Entwickelt auf einem Raspberry Pi Zero 2 W (512 MB RAM) mit ReSpeaker/seeed
+2-Mic HAT unter Raspbian 10 (Buster, 32 Bit, Python 3.7) – alles ist auf
+wenig RAM und eine schonend beschriebene microSD ausgelegt.
 
 > **Erster Start dauert:** Vosk-Modell laden, Piper starten, Netz nach
 > Shellys durchsuchen und den Sprach-Cache aufbauen braucht auf einem kleinen
@@ -26,9 +28,21 @@ Raspbian 10 (Buster, 32 Bit, Python 3.7).
   ohne Grammatik nacherkannt.
 - **BTHome-Sensoren** (eigene ESP32/BME280/Metriful usw.), automatisch
   gefunden über alle Shellys im Netz, die BTHome-Geräte angelernt haben.
-- **Schalter** (in Arbeit): alle Gen2+-Shellys werden nach schaltbaren
-  Komponenten (`switch:N`, `light:N`) gefragt und mit Sprechnamen
-  aufgelistet; Schalten per Sprache folgt.
+- **Shelly-Schalter** (Gen2+): werden automatisch gefunden und mit ihrem
+  Namen aus der Shelly-App angesprochen. Schalten **immer mit
+  Sicherheitsrückfrage** („Zum Einschalten sag: ja einschalten“), Zustand
+  vorher und nachher wird angesagt, Leistung und Tagesverbrauch bei
+  Geräten mit Strommessung. Sperrliste `switch_locks.json` pro Schalter
+  (nur ein, nur aus, gesperrt). Umbenennen und neue IP-Adressen werden
+  erkannt.
+- **Ansagen unterbrechen**: „stopp“ beendet auch eine laufende Ansage.
+- **Ruhezeit**: täglich feste Zeit (Standard 00:00–05:00) ohne Zuhören und
+  Ansagen; Wecker und Timer klingeln trotzdem. Dazu „schlafe für …“.
+- **Selbstschutz**: bei RAM-Knappheit oder wiederholtem Piper-Ausfall
+  startet der Dienst in einer Ruhephase selbst neu.
+- **Sicherung** der Konfiguration in `backup/`, Wiederherstellen per
+  `tools/config-restore.sh`; `tools/sd-protect.sh` verringert
+  Schreibzugriffe auf die microSD.
 - **Strenge Wake-Word-Prüfung**: „computer“ gilt nur als erstes Wort,
   mit Mindestsicherheit (`wake_min_conf`) und Mindestpegel
   (`wake_min_level`); ähnlich klingende Ausweichwörter (`wake_decoys`)
@@ -66,10 +80,11 @@ Raspbian 10 (Buster, 32 Bit, Python 3.7).
 | `nachrichten` | neueste „tagesschau in 100 Sekunden“ (Feed in `news.feed` änderbar) |
 | `programm neu starten`, `system neu starten` | nach Rückfrage („ja neustarten“): Dienst bzw. Pi neu starten |
 | `hallo`, `guten morgen/tag/abend` | Begrüßung, „guten …“ passend zur Uhrzeit |
-| `schlafe [für] <n> minuten` (1–60), `schlafe` (10 min) | Mikrofon für die Zeit physisch aus; früher wecken nur per Neustart |
+| `schlafe [für] <n> minuten` (1–60), `schlafe` (10 min) | Mikrofon für die Zeit physisch aus; früher wecken nur per Neustart (feste tägliche Zeit: siehe Ruhezeit) |
 | `wetter <ort> [morgen\|übermorgen]`, z. B. `wetter dessau morgen` | Wetter (Open-Meteo), immer mit Ort |
 | `radio <sender>`, `radio`, `radio aus` | Internetradio (radio.garden) |
 | `<wort> abspielen` | Audiodatei aus `audio/` oder von Wikimedia Commons |
+| `was ist <begriff>`, `wer ist <name>` | die ersten zwei Sätze aus der deutschen Wikipedia (Begriff frei erkannt) |
 | `wer bist du`, `info` | Selbstauskunft und Systemstatus |
 
 ## Installation
@@ -281,10 +296,25 @@ class HalloSkill(Skill):
         return "Hallo: sag hallo"
 ```
 
-Über `self.ctx` stehen Sprachausgabe, Töne, Lautstärke, Player, Cache,
-Namensregeln (`ctx.text`) und Programmdaten (`ctx.stats()`) bereit.
-`dispatcher.register_free("wort", handler)` meldet Frei-Befehle an,
-`dispatcher.register_list("name", func)` Listen-Befehle.
+Über `self.ctx` stehen bereit:
+
+| Aufruf | Zweck |
+|---|---|
+| `ctx.speech.say(text)`, `ctx.speech.say_wait()`, `ctx.speech.preload(texte, low=True)` | Sprachausgabe, Warte-Ansage, Vorberechnen |
+| `ctx.text` | Sprechregeln: `number_word`, `quantity`/`phrase` (grammatisch richtige Mengen), `clock`, `date`, `ordinal`, `normalize` |
+| `ctx.tones`, `ctx.volume`, `ctx.player`, `ctx.cache` | Töne, Lautstärke, Audio-Player (mpv), JSON-Cache je Skill |
+| `ctx.confirm(frage, "ja …", bei_ja, bei_nein)` | Sicherheitsrückfrage, nur die exakte Antwort führt aus |
+| `ctx.ring(text)`, `ctx.announce(func)` | Klingeln (Timer/Wecker), Ansage aus einem Hintergrund-Thread |
+| `ctx.shellys()`, `ctx.search_devices()`, `ctx.network_ok()` | gefundene Shellys, Netz neu durchsuchen, Netzstatus |
+| `ctx.skill_config(name)`, `ctx.stats()`, `ctx.grammar_changed()` | Konfiguration anderer Skills, Programmdaten, Befehle neu anmelden |
+| `ctx.is_service()`, `ctx.exit_program(code)` | läuft als Dienst?, geordnet beenden (Code ≠ 0: Neustart) |
+
+Im Dispatcher: `register(phrase, func)`, `register_list("name", func)`
+(„name listen“ und „liste name“), `register_free("wort", handler)` für
+Frei-Befehle („… abspielen“; mit `first=True` am Satzanfang wie „was ist
+…“), `add_grammar([...])` für Antworten auf Rückfragen. `poll()` wird in
+Ruhephasen regelmäßig aufgerufen (z. B. für Timer). Skills mit
+`devices = True` werden vor den anderen geladen.
 
 ## Verwendete Software und Datenquellen
 
@@ -315,6 +345,10 @@ Stimmen und Binaries sind nicht Teil dieses Repositories.
 - **Übersetzungen: [Wikidata](https://www.wikidata.org/)**, CC0.
 - **Radio: [radio.garden](https://radio.garden/)** – inoffizielle,
   undokumentierte Schnittstelle; es gelten deren Nutzungsbedingungen.
+- **Wissen: [Wikipedia](https://de.wikipedia.org/)**, Texte unter
+  [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/); die
+  Quelle wird bei jeder Antwort angesagt, Antworten werden lokal
+  zwischengespeichert (höchstens 50).
 - **Nachrichten: [tagesschau in 100 Sekunden](https://www.tagesschau.de/)**
   (ARD-aktuell) – öffentlicher Podcast-Feed, wird nur abgespielt, nicht
   gespeichert.

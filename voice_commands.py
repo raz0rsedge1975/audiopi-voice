@@ -3106,15 +3106,21 @@ class CommandDispatcher:
             labels[label or p] = p
         return labels
 
-    def register_free(self, trigger, handler, example=None):
+    free_first = frozenset()
+
+    def register_free(self, trigger, handler, example=None, first=False):
         """Frei-Befehl: "<beliebige wörter> <trigger>", z. B. "ente
         abspielen". Der handler bekommt die Wörter vor dem Auslösewort
         (frei nacherkannt) und gibt True zurück, wenn er etwas tun konnte.
+        first=True: Auslösewort am Satzanfang ("was ist ..."); dann wird
+        immer frei nacherkannt und der handler bekommt die Wörter danach.
         """
         word = self.adapt(trigger)
         if not word:
             return None
         self.free[word] = handler
+        if first:
+            self.free_first = self.free_first | {word}
         if example:
             self.describe_group("frei " + word, example)
         return word
@@ -3522,12 +3528,19 @@ class WakeSession:
         trigger = self.dispatcher.free_trigger(" ".join(words))
         if not (trigger and utterance and self.transcriber):
             return False
+        wake = self.dispatcher.wake_word
+        if trigger in self.dispatcher.free_first:       # "was ist ..."
+            spoken = [w for w in words if w != wake]
+            if not spoken or spoken[0] != trigger:
+                return False
+            if self.dispatcher.match(" ".join(spoken)):
+                return False          # fester Befehl ("was bist du") geht vor
+            force = True
         if not (force or utterance.has_unknown):
             return False
         self.feedback.busy()
         heard = self.transcriber.transcribe(utterance.audio)
         print('  frei erkannt: "{}"'.format(heard))
-        wake = self.dispatcher.wake_word
         free_words = [w for w in heard.split() if w != wake]
         if trigger in free_words:
             i = free_words.index(trigger)
