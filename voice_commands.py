@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import audioop
+import collections
 import array
 import atexit
 import decimal
@@ -562,6 +563,27 @@ class Utterance:
         return self._level
 
 
+class AmbientLevel:
+    """Grundpegel am Mikrofon während einer Wiedergabe: Median der letzten
+    ~3 s (eine kurze eigene Äußerung verschiebt ihn kaum)."""
+
+    def __init__(self, seconds=3.0, chunk_seconds=0.1):
+        self.levels = collections.deque(
+            maxlen=max(5, int(seconds / chunk_seconds)))
+
+    def reset(self):
+        self.levels.clear()
+
+    def update(self, chunk):
+        self.levels.append(EndpointDetector.level(chunk))
+
+    def baseline(self):
+        if len(self.levels) < 5:
+            return None
+        ordered = sorted(self.levels)
+        return ordered[len(ordered) // 2]
+
+
 class WakeGate:
     """Prüft, ob ein Satz wirklich das Wake-Word enthält und ob Befehle
     sicher genug erkannt wurden (gegen Fehlauslösungen).
@@ -572,9 +594,16 @@ class WakeGate:
     gedeutet wird nur, wenn jedes Wort sicher ist."""
 
     def __init__(self, wake, min_conf=0.9, min_level=-50.0,
-                 command_conf=0.7):
+                 command_conf=0.7, playback_conf=0.95, playback_margin=0.0):
         self.wake, self.min_conf = wake, min_conf
         self.min_level, self.command_conf = min_level, command_conf
+        self.playback_conf, self.playback_margin = playback_conf, \
+            playback_margin
+        self.playback = None   # Aufruf -> Grundpegel (dB) bei Wiedergabe
+
+    def playback_base(self):
+        """Grundpegel, solange eine Wiedergabe läuft, sonst None."""
+        return self.playback() if self.playback else None
 
     def wake_ok(self, utterance):
         """True/False; schreibt eine Diagnose-Zeile."""
@@ -582,16 +611,25 @@ class WakeGate:
             return True                    # keine Angaben -> wie bisher
         word, conf = utterance.words[0]
         level = utterance.level
+        base = self.playback_base()
+        min_conf = self.min_conf if base is None else \
+            max(self.min_conf, self.playback_conf)
         reason = None
         if word != self.wake:
             reason = "nicht am Satzanfang"
             conf = dict(utterance.words).get(self.wake, 0.0)
-        elif conf < self.min_conf:
-            reason = "Sicherheit < {:.2f}".format(self.min_conf)
+        elif conf < min_conf:
+            reason = "Sicherheit < {:.2f}".format(min_conf)
         elif level < self.min_level:
             reason = "zu leise < {:.0f} dB".format(self.min_level)
-        print("Wake-Kandidat: {} conf={:.2f} pegel={:.0f} dB -> {}".format(
+        elif base is not None and self.playback_margin > 0 and \
+                level < base + self.playback_margin:
+            reason = "nicht {:.0f} dB über Wiedergabe".format(
+                self.playback_margin)
+        print("Wake-Kandidat: {} conf={:.2f} pegel={:.0f} dB{} -> {}".format(
             self.wake, conf, level,
+            "" if base is None else " (Wiedergabe, Grundpegel {:.0f} dB)"
+            .format(base),
             "angenommen" if not reason else "verworfen ({})".format(reason)))
         return reason is None
 
@@ -1589,6 +1627,9 @@ class AudioPlayer:
         self.proc = None
         self.current = None        # {"source", "file", "title"}
         self.suspended = None      # Startposition bei Fortsetzung
+        self.started = 0.0         # Startzeit des laufenden mpv
+        self.output = collections.deque(maxlen=12)   # letzte mpv-Zeilen
+        self.on_fail = None        # Aufruf(titel) bei Abbruch kurz nach Start
         n = self.kill_orphans()
         if n:
             print("  {} verwaiste Wiedergabe{} beendet".format(
@@ -1621,7 +1662,7 @@ class AudioPlayer:
         return shutil.which("mpv") is not None
 
     def _spawn(self, start=0):
-        cmd = ["mpv", "--no-video", "--really-quiet",
+        cmd = ["mpv", "--no-video", "--quiet", "--msg-level=all=warn",
                "--volume={}".format(self.volume),
                "--input-ipc-server=" + self.sock_path]
         if self.audio_device:
@@ -1629,9 +1670,27 @@ class AudioPlayer:
         if start:
             cmd.append("--start={:.1f}".format(start))
         cmd.append(self.current["source"])
+        self.output.clear()
         self.proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL,
-                                     stdout=subprocess.DEVNULL,
-                                     stderr=subprocess.DEVNULL)
+                                     stdout=subprocess.PIPE,
+                                     stderr=subprocess.STDOUT,
+                                     universal_newlines=True,
+                                     errors="replace")
+        self.started = time.time()
+        threading.Thread(target=self._collect, args=(self.proc,),
+                         daemon=True).start()
+
+    def _collect(self, proc):
+        """mpv-Warnungen und -Fehler sofort ins Log (z. B. Audiogerät
+        belegt: mpv spielt dann stumm weiter) und für die Diagnose puffern."""
+        try:
+            for line in proc.stdout:
+                line = line.strip()
+                if line:
+                    self.output.append(line)
+                    print("   mpv: " + line)
+        except (OSError, ValueError):
+            pass
 
     def _kill(self):
         if self.proc and self.proc.poll() is None:
@@ -1697,11 +1756,25 @@ class AudioPlayer:
             start, self.suspended = self.suspended, None
             self._spawn(start)
 
+    FAIL_WINDOW = 5.0              # s: Ende so kurz nach Start = Fehler
+
     def poll(self):
-        """Dateiende erkennen und aufräumen."""
+        """Dateiende erkennen und aufräumen; endet mpv kurz nach dem Start
+        von selbst, ist etwas schiefgegangen -> Meldungen ins Log."""
         if self.proc and self.proc.poll() is not None \
                 and self.suspended is None:
+            code, title = self.proc.returncode, (self.current or {}).get(
+                "title", "?")
+            early = time.time() - self.started < self.FAIL_WINDOW
             self.proc, self.current = None, None
+            if early:
+                time.sleep(0.1)                  # Lese-Thread aufholen lassen
+                print("!! Wiedergabe '{}' nach {:.1f} s beendet (mpv-Code "
+                      "{}{})".format(title, time.time() - self.started, code,
+                                     "" if self.output else
+                                     ", keine Meldung von mpv"))
+                if self.on_fail:
+                    self.on_fail(title)
 
     def close(self):
         self.stop()
@@ -3568,6 +3641,10 @@ class WakeSession:
         wake = self.dispatcher.wake_word
         words = text.split()
         phrase = self._priority(text)
+        if phrase and not self.listening and \
+                self.gate.playback_base() is not None and \
+                not self.gate.wake_ok(utterance):
+            return False              # "computer stopp" aus dem Lautsprecher
         if phrase:
             print("  {} -> {} (Vorrang)".format(text, phrase))
             if self.pending:
@@ -4009,6 +4086,11 @@ class Settings:
         "wake_min_level": -50,     # dBFS, leiser -> ignoriert
         "command_min_conf": 0.7,   # Mindestsicherheit der Befehlswörter
         "confirm_min_conf": 0.85,  # Sicherheit je Wort bei Bestätigungen
+        # während Radio/Audio läuft: Wake-Word strenger (eigener Lautsprecher)
+        "playback_wake_conf": 0.95,
+        # dB über dem Grundpegel der Wiedergabe; 0 = aus (ist der eigene
+        # Lautsprecher am Mikrofon lauter als die Stimme, sperrt sonst alles)
+        "playback_wake_margin": 0,
         "wake_decoys": ["komm", "kommt", "kommen", "kompott", "komplett",
                         "kompass", "kommentar", "konzert"],
         "endpoint_silence": 0.35,  # s Stille bis Satzende (schneller als Vosk)
@@ -4240,6 +4322,8 @@ class VoiceAssistant:
         self.volume.register(self.dispatcher)
         self.player = AudioPlayer(volume=s.music_volume)
         self.notices = NoticeQueue(self.player, self.quiet)
+        self.player.on_fail = lambda title: self.notices.add(
+            lambda: self.speech.say("Wiedergabe fehlgeschlagen."))
         self.alarm = AlarmBell(self.tones, self.speech, self.player)
         self.stopper = StopController()
         self.stopper.register("Alarm", self.alarm.stop)
@@ -4303,7 +4387,13 @@ class VoiceAssistant:
                                    gate=WakeGate(self.dispatcher.wake_word,
                                                  s.wake_min_conf,
                                                  s.wake_min_level,
-                                                 s.command_min_conf))
+                                                 s.command_min_conf,
+                                                 float(s.playback_wake_conf),
+                                                 float(s.playback_wake_margin)))
+        self.ambient = AmbientLevel(seconds=3.0,
+                                    chunk_seconds=float(s.audio_chunk))
+        self.session.gate.playback = lambda: (
+            self.ambient.baseline() if self.rec_mode == "wake" else None)
         self.session.confirm_conf = float(s.confirm_min_conf)
         self.feedback.idle()          # LED je nach Systemzustand
 
@@ -4319,10 +4409,40 @@ class VoiceAssistant:
         self.tones.play("stop")
 
     # --- Betrieb -------------------------------------------------------
+    rec_mode = "full"
+
     def _new_recognizer(self):
-        self.recognizer = CommandRecognizer(self.model,
-                                            self.dispatcher.phrases(),
-                                            decoys=self.dispatcher.decoys)
+        """Volle Befehlsgrammatik + kleiner Erkenner für die Zeit, in der
+        Radio/Audio läuft: nur Wake-Word, Ausweichwörter und Vorrang-Befehle
+        (spart CPU, kein Wortsalat aus der Wiedergabe)."""
+        d = self.dispatcher
+        self.full_recognizer = CommandRecognizer(self.model, d.phrases(),
+                                                 decoys=d.decoys)
+        priority = [p for p in (d.adapt(x) for x in self.s.priority_commands)
+                    if p]
+        wake_phrases = [d.wake_word] + list(d.decoys) + priority + [
+            "{} {}".format(d.wake_word, p) for p in priority]
+        self.wake_recognizer = CommandRecognizer(self.model, wake_phrases,
+                                                 decoys=d.decoys)
+        self.recognizer = self.wake_recognizer if self.rec_mode == "wake" \
+            else self.full_recognizer
+
+    def _select_recognizer(self):
+        """Während einer Wiedergabe (und ohne offenes Fenster) nur auf das
+        Wake-Word hören; sonst alle Befehle."""
+        mode = "wake" if self.player.playing() and \
+            not self.session.listening else "full"
+        if mode == self.rec_mode:
+            return
+        self.rec_mode = mode
+        self.recognizer = self.wake_recognizer if mode == "wake" \
+            else self.full_recognizer
+        self.recognizer.reset()
+        self.buffer.clear()
+        self.endpoint.reset()
+        self.ambient.reset()
+        print("Erkennung: {}".format("nur Wake-Word (Wiedergabe läuft)"
+                                     if mode == "wake" else "alle Befehle"))
 
     def _clear(self, flush=True):
         if flush:
@@ -4355,7 +4475,10 @@ class VoiceAssistant:
                 len(self.dispatcher.phrases())))
 
     def _listen_once(self):
+        self._select_recognizer()
         data = self.audio.read()
+        if self.rec_mode == "wake":
+            self.ambient.update(data)
         self.buffer.append(data)
         text = self.recognizer.feed(data)
         partial = None

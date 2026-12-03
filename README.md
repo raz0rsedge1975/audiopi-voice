@@ -49,6 +49,16 @@ wenig RAM und eine schonend beschriebene microSD ausgelegt.
   fangen Fehlerkennungen ab, Befehle brauchen `command_min_conf`. Jeder
   Kandidat steht als „Wake-Kandidat: … conf=… pegel=…“ im Log – damit
   lassen sich die Schwellen an den Raum anpassen.
+- **Während Radio/Audio läuft** hört der Assistent nur auf „computer“
+  (und „computer stopp“) – mit einem kleinen eigenen Erkenner statt der
+  vollen Befehlsliste: weniger CPU, kein Wortsalat aus dem Lautsprecher,
+  strengere Sicherheit (`playback_wake_conf`, 0,95). Nach dem Wake-Word
+  wird die Wiedergabe angehalten und alle Befehle gelten wie sonst.
+  Optional ein Mindestabstand zum Grundpegel der Wiedergabe
+  (`playback_wake_margin`, Standard aus).
+- **Wiedergabe-Diagnose**: Warnungen und Fehler von mpv stehen im Log;
+  bricht eine Wiedergabe kurz nach dem Start ab, sagt der Assistent
+  „Wiedergabe fehlgeschlagen.“
 - **Schnelles Satzende**: eigene Erkennung – ändert sich das
   Zwischenergebnis nicht mehr und ist es `endpoint_silence` Sekunden
   (0,35) still, wird der Satz sofort abgeschlossen statt auf Vosk zu warten.
