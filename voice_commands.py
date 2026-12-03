@@ -456,23 +456,30 @@ class Vocabulary:
 class CommandRecognizer:
     """Erkennt nur Phrasen aus der vorgegebenen Kommandoliste."""
 
-    def __init__(self, model, phrases, rate=16000):
+    def __init__(self, model, phrases, rate=16000, decoys=()):
         grammar = json.dumps(phrases + ["[unk]"], ensure_ascii=False)
         self.rec = KaldiRecognizer(model, rate, grammar)
+        self.rec.SetWords(True)              # Sicherheit je Wort
+        self.ignore = {"[unk]"} | set(decoys)
 
-    @staticmethod
-    def _clean(text):
-        return " ".join(w for w in text.split() if w != "[unk]")
+    def _clean(self, text):
+        """Ohne [unk] und Ausweichwörter (die lösen nie etwas aus)."""
+        return " ".join(w for w in text.split() if w not in self.ignore)
 
     def feed(self, data):
         """Finaler Text (ohne [unk]) oder None, solange noch gesprochen wird.
-        Der Rohtext mit [unk] (= unbekanntes Wort) steht in self.raw."""
+        Der Rohtext mit [unk] (= unbekanntes Wort) steht in self.raw,
+        die Wörter mit Sicherheit (0..1) in self.words."""
         if self.rec.AcceptWaveform(data):
-            self.raw = json.loads(self.rec.Result()).get("text", "")
+            result = json.loads(self.rec.Result())
+            self.raw = result.get("text", "")
+            self.words = [(w.get("word", ""), float(w.get("conf", 1.0)))
+                          for w in result.get("result", [])]
             return self._clean(self.raw)
         return None
 
     raw = ""
+    words = []
 
     def partial(self):
         """Zwischenergebnis: nicht leer, solange gerade jemand spricht."""
@@ -486,12 +493,77 @@ class CommandRecognizer:
 class Utterance:
     """Ein erkannter Satz: Text, Rohtext (mit [unk]) und Audio."""
 
-    def __init__(self, text, raw="", audio=b""):
+    def __init__(self, text, raw="", audio=b"", words=None, rate=16000):
         self.text, self.raw, self.audio = text, raw, audio
+        self.words = list(words or [])     # [(wort, sicherheit)] inkl. [unk]
+        self.rate = rate
+        self._level = None
 
     @property
     def has_unknown(self):
         return "[unk]" in self.raw.split()
+
+    @property
+    def level(self):
+        """Pegel des lautesten 50-ms-Abschnitts in dBFS (0 = Maximum,
+        -90 = Stille)."""
+        if self._level is None:
+            step = int(self.rate * 0.05) * 2
+            peak = max((audioop.rms(self.audio[i:i + step], 2)
+                        for i in range(0, len(self.audio) - 1, step)),
+                       default=0)
+            self._level = 20 * math.log10(peak / 32768.0) if peak else -90.0
+        return self._level
+
+
+class WakeGate:
+    """Prüft, ob ein Satz wirklich das Wake-Word enthält und ob Befehle
+    sicher genug erkannt wurden (gegen Fehlauslösungen).
+
+    Wake-Word gilt nur, wenn es das erste Wort ist, die Sicherheit
+    mindestens min_conf beträgt und der Satz laut genug ist (min_level dBFS).
+    Befehlswörter brauchen im Mittel command_conf; ergänzt/tolerant
+    gedeutet wird nur, wenn jedes Wort sicher ist."""
+
+    def __init__(self, wake, min_conf=0.9, min_level=-50.0,
+                 command_conf=0.7):
+        self.wake, self.min_conf = wake, min_conf
+        self.min_level, self.command_conf = min_level, command_conf
+
+    def wake_ok(self, utterance):
+        """True/False; schreibt eine Diagnose-Zeile."""
+        if utterance is None or not utterance.words:
+            return True                    # keine Angaben -> wie bisher
+        word, conf = utterance.words[0]
+        level = utterance.level
+        reason = None
+        if word != self.wake:
+            reason = "nicht am Satzanfang"
+            conf = dict(utterance.words).get(self.wake, 0.0)
+        elif conf < self.min_conf:
+            reason = "Sicherheit < {:.2f}".format(self.min_conf)
+        elif level < self.min_level:
+            reason = "zu leise < {:.0f} dB".format(self.min_level)
+        print("Wake-Kandidat: {} conf={:.2f} pegel={:.0f} dB -> {}".format(
+            self.wake, conf, level,
+            "angenommen" if not reason else "verworfen ({})".format(reason)))
+        return reason is None
+
+    def command_check(self, utterance):
+        """(ok, tolerant): ok = mittlere Sicherheit reicht, tolerant = jedes
+        Wort sicher (sonst nur exakte Befehle). Ohne Angaben: (True, True)."""
+        if utterance is None:
+            return True, True
+        confs = [c for w, c in utterance.words
+                 if w not in ("[unk]", self.wake)]
+        if not confs:
+            return True, True
+        mean = sum(confs) / len(confs)
+        if mean < self.command_conf:
+            print("  verworfen: {} (Sicherheit {:.2f} < {:.2f})".format(
+                utterance.text, mean, self.command_conf))
+            return False, False
+        return True, min(confs) >= self.command_conf
 
 
 class UtteranceBuffer:
@@ -2615,11 +2687,28 @@ class CommandDispatcher:
     def commands(self, all_=False):
         return list(self.actions) if all_ else list(self.listed)
 
+    decoys = ()
+
+    def set_decoys(self, words):
+        """Ausweichwörter, die ähnlich wie das Wake-Word klingen: Vosk kann
+        Laute darauf abbilden statt auf das Wake-Word. Lösen nichts aus."""
+        known = []
+        verbose, self.verbose = self.verbose, False
+        for w in words:
+            adapted = self.adapt(w)
+            if adapted and adapted != self.wake_word and \
+                    adapted not in self.actions:
+                known.append(adapted)
+        self.verbose = verbose
+        self.decoys = tuple(known)
+        return self.decoys
+
     def phrases(self):
         """Grammatik: Wake-Word, Befehle allein und am Stück gesprochen,
-        dazu die Auslösewörter der Frei-Befehle."""
+        dazu die Auslösewörter der Frei-Befehle und Ausweichwörter."""
         free = [w for w in self.free if w not in self.actions]
-        return ([self.wake_word] + list(self.actions) + free
+        return ([self.wake_word] + list(self.decoys) + list(self.actions)
+                + free
                 + ["{} {}".format(self.wake_word, p)
                    for p in list(self.actions) + free])
 
@@ -2927,8 +3016,9 @@ class WakeSession:
     """
 
     def __init__(self, dispatcher, feedback, window=6.0, player=None,
-                 done_tone=True, transcriber=None):
+                 done_tone=True, transcriber=None, gate=None):
         self.dispatcher, self.feedback = dispatcher, feedback
+        self.gate = gate or WakeGate(dispatcher.wake_word, 0.0, -90.0, 0.0)
         self.window, self.player = window, player
         self.done_tone = done_tone
         self.choices = {}             # Antwortwörter -> Befehl (Rückfrage)
@@ -3054,10 +3144,17 @@ class WakeSession:
                 if self.dispatcher.match(text):
                     print("  {} (Fenster bereits geschlossen)".format(text))
                 return False
+            if not self.gate.wake_ok(utterance):
+                return False
             rest = " ".join(words[words.index(wake) + 1:])
+            ok, tolerant = self.gate.command_check(utterance) if rest \
+                else (True, True)
+            if rest and not ok:
+                self._open()                      # Wake-Word galt, Befehl
+                return True                       # nicht -> neu zuhören
             if rest and self._free(rest.split(), utterance):
                 return True                       # z. B. "ente abspielen"
-            if rest and self._run(rest):          # am Stück gesprochen
+            if rest and self._run(rest, tolerant):   # am Stück gesprochen
                 return True
             if rest and self._free(rest.split(), utterance, force=True):
                 return True
@@ -3070,11 +3167,15 @@ class WakeSession:
         if not words:
             self._open()
             return True
+        ok, tolerant = self.gate.command_check(utterance)
+        if not ok:
+            self.keep_alive()
+            return False
         if self.choices and self._answer(words):
             return True
         if self._free(words, utterance):          # unbekanntes Wort dabei
             return True
-        if self._run(" ".join(words)):
+        if self._run(" ".join(words), tolerant):
             return True
         if self._free(words, utterance, force=True):
             return True
@@ -3107,17 +3208,7 @@ class WakeSession:
             self._run(phrase, False)
             return "flush"
         if not self.listening:
-            if wake not in words:
-                return None
-            rest = " ".join(words[words.index(wake) + 1:])
-            if rest:
-                if self.dispatcher.unambiguous(rest):
-                    print("erkannt (sofort):", partial)
-                    return "flush" if self._run(rest, False) else None
-                return None      # Satz läuft noch ("computer wetter ...")
-            print("erkannt (sofort):", wake)
-            self._open()
-            return "flush"           # Signalton nicht als Wort erkennen
+            return None      # Wake-Word erst im fertigen Satz (WakeGate)
         while words and words[0] == wake:
             words = words[1:]
         if words and self.dispatcher.unambiguous(" ".join(words)):
@@ -3287,6 +3378,12 @@ class Settings:
         "speech_pause": 0.25,      # s Pause vor einem Messwert
         "number_pause": True,      # kurze Pause nach der Zahl ("3, Grad")
         "number_rate": 1.2,        # Messwerte langsamer (1.0 = normal)
+        # Wake-Word strenger prüfen (Werte siehe "Wake-Kandidat" im Log)
+        "wake_min_conf": 0.9,      # Mindestsicherheit des Wake-Words
+        "wake_min_level": -50,     # dBFS, leiser -> ignoriert
+        "command_min_conf": 0.7,   # Mindestsicherheit der Befehlswörter
+        "wake_decoys": ["komm", "kommt", "kommen", "kompott", "komplett",
+                        "kompass", "kommentar", "konzert"],
         "sleep_default": 10,       # min für "schlafe" ohne Zeitangabe
         "ready_text": "Initialisierung abgeschlossen, ich bin empfangsbereit.",
         # Als Dienst: true = Ausgaben auf den Terminals des angemeldeten
@@ -3438,6 +3535,8 @@ class VoiceAssistant:
         self.model = Model(self.s.path(self.s.vosk_model))
         self.dispatcher = CommandDispatcher(
             self.s.wake_word, vocabulary=Vocabulary(self.model))
+        decoys = self.dispatcher.set_decoys(self.s.wake_decoys)
+        print("Ausweichwörter:", ", ".join(decoys) or "-")
 
     def _build_devices(self):
         """BLE-Observer finden und daraus die Sensorliste bilden."""
@@ -3516,7 +3615,11 @@ class VoiceAssistant:
         self.session = WakeSession(self.dispatcher, self.feedback,
                                    window=s.window, player=self.player,
                                    done_tone=s.done_tone,
-                                   transcriber=FreeTranscriber(self.model))
+                                   transcriber=FreeTranscriber(self.model),
+                                   gate=WakeGate(self.dispatcher.wake_word,
+                                                 s.wake_min_conf,
+                                                 s.wake_min_level,
+                                                 s.command_min_conf))
         self.feedback.idle()          # LED je nach Systemzustand
 
     def _preload(self):
@@ -3533,7 +3636,8 @@ class VoiceAssistant:
     # --- Betrieb -------------------------------------------------------
     def _new_recognizer(self):
         self.recognizer = CommandRecognizer(self.model,
-                                            self.dispatcher.phrases())
+                                            self.dispatcher.phrases(),
+                                            decoys=self.dispatcher.decoys)
 
     def _clear(self, flush=True):
         if flush:
@@ -3563,7 +3667,7 @@ class VoiceAssistant:
         text = self.recognizer.feed(data)
         if text is not None:          # Satzende: Audio des Satzes abholen
             utterance = Utterance(text, self.recognizer.raw,
-                                  self.buffer.take())
+                                  self.buffer.take(), self.recognizer.words)
         if text:
             print("erkannt:", text if text == self.recognizer.raw
                   else "{}  [{}]".format(text, self.recognizer.raw))

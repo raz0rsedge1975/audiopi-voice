@@ -29,6 +29,12 @@ Raspbian 10 (Buster, 32 Bit, Python 3.7).
 - **Schalter** (in Arbeit): alle Gen2+-Shellys werden nach schaltbaren
   Komponenten (`switch:N`, `light:N`) gefragt und mit Sprechnamen
   aufgelistet; Schalten per Sprache folgt.
+- **Strenge Wake-Word-Prüfung**: „computer“ gilt nur als erstes Wort,
+  mit Mindestsicherheit (`wake_min_conf`) und Mindestpegel
+  (`wake_min_level`); ähnlich klingende Ausweichwörter (`wake_decoys`)
+  fangen Fehlerkennungen ab, Befehle brauchen `command_min_conf`. Jeder
+  Kandidat steht als „Wake-Kandidat: … conf=… pegel=…“ im Log – damit
+  lassen sich die Schwellen an den Raum anpassen.
 - **Selbstheilung**: kein Netz → rote LED, Neuversuch jede Minute.
 - **Sprach-Cache**: feste Ansagen, Sensor-Bausteine und Messwerte werden
   vorberechnet. Messwerte („3, Grad Celsius“) werden mit kurzer Pause davor
