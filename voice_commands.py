@@ -1640,8 +1640,8 @@ class NoticeQueue:
     ist. So kollidieren sie nie mit anderen Ansagen; laufende Wiedergabe
     wird dafür kurz angehalten."""
 
-    def __init__(self, player=None):
-        self.player = player
+    def __init__(self, player=None, quiet=None):
+        self.player, self.quiet = player, quiet
         self.items = queue.Queue()
 
     def add(self, func):
@@ -1655,6 +1655,9 @@ class NoticeQueue:
                 func = self.items.get_nowait()
             except queue.Empty:
                 return ran
+            if self.quiet and self.quiet.active():
+                print("  Ansage in der Ruhezeit unterdrückt")
+                continue
             if self.player:
                 self.player.suspend()
             try:
@@ -3695,6 +3698,59 @@ class SelfGuard:
         return None
 
 
+class QuietHours:
+    """Tägliche Ruhezeit (z. B. 00:00-05:00, auch über Mitternacht).
+
+    listen=False: wie der Schlaf-Modus – Mikrofon aus, keine Ansagen;
+    listen=True: Befehle gehen, nur Meldungen von selbst entfallen.
+    Wecker und Timer klingeln immer."""
+
+    def __init__(self, config):
+        config = config or {}
+        self.start = self._minutes(config.get("from"))
+        self.end = self._minutes(config.get("to"))
+        self.listen = bool(config.get("listen", False))
+        self.enabled = None not in (self.start, self.end) and \
+            self.start != self.end
+        if config and not self.enabled:
+            print("  quiet_hours ungültig ({}) – keine Ruhezeit".format(
+                config))
+
+    @staticmethod
+    def _minutes(text):
+        try:
+            hour, minute = str(text).split(":")
+            hour, minute = int(hour), int(minute)
+            if 0 <= hour < 24 and 0 <= minute < 60:
+                return hour * 60 + minute
+        except (ValueError, AttributeError):
+            pass
+        return None
+
+    def active(self, now=None):
+        """True während der Ruhezeit."""
+        if not self.enabled:
+            return False
+        t = time.localtime(now)
+        m = t.tm_hour * 60 + t.tm_min
+        if self.start < self.end:
+            return self.start <= m < self.end
+        return m >= self.start or m < self.end     # über Mitternacht
+
+    def silent(self, now=None):
+        """True, wenn gerade nicht zugehört wird (listen=False)."""
+        return not self.listen and self.active(now)
+
+    def text(self):
+        return "{:02d}:{:02d}-{:02d}:{:02d}{}".format(
+            self.start // 60, self.start % 60, self.end // 60,
+            self.end % 60, "" if not self.listen else " (hört zu)") \
+            if self.enabled else "aus"
+
+    def end_text(self):
+        return "{:02d}:{:02d}".format(self.end // 60, self.end % 60)
+
+
 class SleepControl:
     """Schlaf-Modus: für eine Zeit wird physisch nicht zugehört.
 
@@ -3870,6 +3926,9 @@ class Settings:
         "wait_text": "Einen Moment, bitte.",   # wenn etwas dauert
         "auto_restart": True,      # Selbstschutz: Neustart bei RAM-/Piper-Not
         "guard_min_mb": 30,        # MB freier RAM, darunter 60 s -> Neustart
+        # tägliche Ruhezeit: listen false = wie "schlafe" (Mikrofon aus,
+        # keine Ansagen); Wecker und Timer klingeln trotzdem; null = aus
+        "quiet_hours": {"from": "00:00", "to": "05:00", "listen": False},
         "sleep_default": 10,       # min für "schlafe" ohne Zeitangabe
         "ready_text": "Initialisierung abgeschlossen, ich bin empfangsbereit.",
         # Als Dienst: true = Ausgaben auf den Terminals des angemeldeten
@@ -4023,6 +4082,8 @@ class VoiceAssistant:
 
     def build(self):
         self.sleep = SleepControl()
+        self.quiet = QuietHours(self.s.quiet_hours)
+        print("Ruhezeit:", self.quiet.text())
         self.guard = SelfGuard(bool(self.s.auto_restart),
                                float(self.s.guard_min_mb))
         self.hardware = AudioHardware(self.s.mic, self.s.sound_card,
@@ -4086,7 +4147,7 @@ class VoiceAssistant:
                                     step=s.volume_step, minimum=s.volume_min)
         self.volume.register(self.dispatcher)
         self.player = AudioPlayer(volume=s.music_volume)
-        self.notices = NoticeQueue(self.player)
+        self.notices = NoticeQueue(self.player, self.quiet)
         self.alarm = AlarmBell(self.tones, self.speech, self.player)
         self.stopper = StopController()
         self.stopper.register("Alarm", self.alarm.stop)
@@ -4228,23 +4289,38 @@ class VoiceAssistant:
             self._clear()
 
     def _sleep_step(self):
-        """Schlaf-Modus: Mikrofon aus, Hintergrundarbeit läuft weiter."""
+        """Schlaf-Modus oder Ruhezeit: Mikrofon aus, Hintergrundarbeit
+        (Wecker, Timer, Sensoren, Cache) läuft weiter. Nach dem Schlaf
+        kommt "Ich bin wieder wach", nach der Ruhezeit nichts."""
         if not self.audio.paused:
             self.session.end()
             self.audio.pause()
             self.feedback.idle()          # LEDs aus (rot bei Fehler)
-            print("schläft bis {} (Mikrofon aus)".format(
-                self.sleep.until_text()))
-        if not self.sleep.expired():
+            if self.sleep.active():
+                print("schläft bis {} (Mikrofon aus)".format(
+                    self.sleep.until_text()))
+            else:
+                print("Ruhezeit bis {} (Mikrofon aus)".format(
+                    self.quiet.end_text()))
+        woke = False
+        if self.sleep.expired():
+            self.sleep.clear()
+            woke = True
+        if self.sleep.active() or self.quiet.silent():
+            if woke:
+                print("Schlaf vorbei, Ruhezeit läuft noch bis {}".format(
+                    self.quiet.end_text()))
             time.sleep(0.5)
             return
-        self.sleep.clear()
         self.audio.resume()
         self._clear()
-        print("wieder wach")
-        self.tones.play("start")
-        self.speech.say("Ich bin wieder wach")
-        self._clear()
+        if woke:
+            print("wieder wach")
+            self.tones.play("start")
+            self.speech.say("Ich bin wieder wach")
+            self._clear()
+        else:
+            print("Ruhezeit vorbei, höre wieder zu")
 
     @staticmethod
     def _terminate(signum, frame):
@@ -4262,12 +4338,13 @@ class VoiceAssistant:
                 chunk=max(400, int(16000 * float(self.s.audio_chunk))))
             self._new_recognizer()
             self.refresher.start()
-            self.speech.say(self.s.ready_text)
+            if not self.quiet.silent():       # nachts kein Bereit-Text
+                self.speech.say(self.s.ready_text)
             print("Höre zu ... (Strg+C beendet)")
             while self.exit_code is None:
                 self._maintenance()
                 self._guard()
-                if self.sleep.active():
+                if self.sleep.active() or self.quiet.silent():
                     self._sleep_step()
                     continue
                 self._listen_once()

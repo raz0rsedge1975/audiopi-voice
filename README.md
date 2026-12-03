@@ -239,8 +239,22 @@ unter `~/.config/systemd/user/` ablegen (ohne `User=`) und mit
   Versionen werden beim Start mit ihrem Standardwert ans Ende angehängt,
   eigene Werte bleiben unverändert.
 - **`skills.json`** – Einstellungen der Skills (Radiosender, Wetterorte,
-  Audio). Bei `audiofile.contact` eine Kontaktadresse eintragen
-  (Wikimedia verlangt sie im User-Agent).
+  Audio, Wecker, Nachrichten). `audiofile.contact` ist optional – leer
+  wird die Projekt-URL als Kontakt im User-Agent für Wikimedia genutzt.
+
+### Ruhezeit
+
+```json
+"quiet_hours": {"from": "00:00", "to": "05:00", "listen": false}
+```
+
+Täglich wiederkehrend (auch über Mitternacht, z. B. `22:00`–`06:30`),
+standardmäßig 00:00–05:00. Mit `"listen": false` verhält sich der
+Assistent in dieser Zeit wie im Schlaf-Modus: Mikrofon aus, LEDs aus, keine
+Ansagen – Beginn und Ende ohne Ansage. **Wecker und Timer klingeln
+trotzdem** (ohne „stopp“, nach 60 s Ende). Mit `"listen": true` werden
+Befehle weiter beantwortet, nur Meldungen von selbst entfallen.
+`"quiet_hours": null` schaltet die Ruhezeit ab.
 
 Shelly-Geräte: BTHome-Geräte im Shelly **lokal** als Komponente anlegen und
 sinnvoll benennen – der Ort kommt aus dem Gerätenamen („Sensor Garage“ →
