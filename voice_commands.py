@@ -1655,15 +1655,21 @@ class SkillContext:
 
     def __init__(self, speech, tones, volume, player, cache, base_dir,
                  stats=None, shellys=None, sleep=None, settings=None,
-                 search=None, confirm=None, grammar_changed=None):
+                 search=None, confirm=None, grammar_changed=None,
+                 network_ok=None):
         self.sleep, self.settings = sleep, settings
         self._search = search
         self._confirm, self._grammar_changed = confirm, grammar_changed
+        self._network_ok = network_ok
         self.vocabulary = None          # Wortschatz (für Namensprüfungen)
         self.speech, self.tones, self.volume = speech, tones, volume
         self.player, self.cache, self.base_dir = player, cache, base_dir
         self._stats = stats
         self._shellys = shellys
+
+    def network_ok(self):
+        """False, wenn das System gerade kein Netz hat (rote LED)."""
+        return self._network_ok() if self._network_ok else True
 
     def confirm(self, question, accept, on_yes, on_no=None, timeout=8.0):
         """Sicherheitsrückfrage: question sagen, nur die Antwort `accept`
@@ -3642,7 +3648,7 @@ class Settings:
             print("  config.json nicht ergänzbar: {}".format(e))
 
     def _write_template(self):
-        data = {"_hinweis": "Nur abweichende Werte nötig; 'auto' = "
+        data = {"_note": "Nur abweichende Werte nötig; 'auto' = "
                             "automatisch erkennen."}
         data.update(self.DEFAULTS)
         try:
@@ -3779,7 +3785,9 @@ class VoiceAssistant:
                            sleep=self.sleep, settings=s,
                            search=lambda: self.observers.discover(full=True),
                            confirm=lambda *a: self.session.confirm(*a),
-                           grammar_changed=self._mark_grammar)
+                           grammar_changed=self._mark_grammar,
+                           network_ok=lambda: self.status.state !=
+                           SystemStatus.NO_NETWORK)
         ctx.vocabulary = self.dispatcher.vocabulary
         self.skills = SkillManager(ctx, s.path(s.skills_dir),
                                    s.path(s.skills_config))

@@ -7,8 +7,8 @@ skills.json:
                    {"name": "frankfurt", "query": "Frankfurt am Main"},
                    {"name": "paris", "query": "Paris", "country": "FR"}]
     }
-Ohne "places" gilt die eingebaute Liste (große deutsche Städte + Umgebung
-Dessau). Koordinaten holt der Skill über die Open-Meteo-Geocoding-API und
+Ohne "places" gilt die eingebaute Liste: Heimatort + Berlin, Hamburg,
+München, Frankfurt am Main, Leipzig. Koordinaten holt der Skill über die Open-Meteo-Geocoding-API und
 merkt sie in skills_cache.json.
 
 Befehle: "wetter <ort>", "wetter <ort> heute|morgen|übermorgen"
@@ -36,51 +36,13 @@ WMO = {
 
 # Eingebaute Ortsliste: (Sprechname, Suchbegriff für die Geocoding-API)
 DEFAULT_PLACES = [
-    # Umgebung Dessau-Roßlau
-    ("wittenberg", "Lutherstadt Wittenberg"), ("köthen", "Köthen"),
-    ("bitterfeld", "Bitterfeld-Wolfen"), ("wolfen", "Wolfen"),
-    ("zerbst", "Zerbst"), ("bernburg", "Bernburg"), ("wörlitz", "Wörlitz"),
-    ("oranienbaum", "Oranienbaum"), ("aken", "Aken"), ("coswig", "Coswig"),
-    ("gräfenhainichen", "Gräfenhainichen"), ("roßlau", "Roßlau"),
-    ("halle", "Halle (Saale)"), ("magdeburg", "Magdeburg"),
-    ("schönebeck", "Schönebeck"), ("staßfurt", "Staßfurt"),
-    ("aschersleben", "Aschersleben"), ("halberstadt", "Halberstadt"),
-    ("wernigerode", "Wernigerode"), ("quedlinburg", "Quedlinburg"),
-    ("merseburg", "Merseburg"), ("weißenfels", "Weißenfels"),
-    ("naumburg", "Naumburg"), ("stendal", "Stendal"),
-    # Große deutsche Städte
+    # Heimatort kommt aus "place" (Sprechname "dessau"); dazu wenige große
+    # Städte – eine kleine Liste hält die Grammatik klein (weniger
+    # Fehlerkennungen). Eigene Orte: "places" in skills.json.
     ("berlin", "Berlin"), ("hamburg", "Hamburg"), ("münchen", "München"),
-    ("köln", "Köln"), ("frankfurt", "Frankfurt am Main"),
-    ("stuttgart", "Stuttgart"), ("düsseldorf", "Düsseldorf"),
-    ("leipzig", "Leipzig"), ("dortmund", "Dortmund"), ("essen", "Essen"),
-    ("bremen", "Bremen"), ("dresden", "Dresden"), ("hannover", "Hannover"),
-    ("nürnberg", "Nürnberg"), ("duisburg", "Duisburg"),
-    ("bochum", "Bochum"), ("wuppertal", "Wuppertal"),
-    ("bielefeld", "Bielefeld"), ("bonn", "Bonn"), ("münster", "Münster"),
-    ("mannheim", "Mannheim"), ("karlsruhe", "Karlsruhe"),
-    ("augsburg", "Augsburg"), ("wiesbaden", "Wiesbaden"),
-    ("aachen", "Aachen"), ("braunschweig", "Braunschweig"),
-    ("kiel", "Kiel"), ("chemnitz", "Chemnitz"), ("freiburg", "Freiburg im Breisgau"),
-    ("mainz", "Mainz"), ("lübeck", "Lübeck"), ("erfurt", "Erfurt"),
-    ("rostock", "Rostock"), ("kassel", "Kassel"), ("potsdam", "Potsdam"),
-    ("saarbrücken", "Saarbrücken"), ("oldenburg", "Oldenburg"),
-    ("osnabrück", "Osnabrück"), ("darmstadt", "Darmstadt"),
-    ("heidelberg", "Heidelberg"), ("regensburg", "Regensburg"),
-    ("paderborn", "Paderborn"), ("ingolstadt", "Ingolstadt"),
-    ("würzburg", "Würzburg"), ("ulm", "Ulm"), ("wolfsburg", "Wolfsburg"),
-    ("göttingen", "Göttingen"), ("koblenz", "Koblenz"),
-    ("bremerhaven", "Bremerhaven"), ("jena", "Jena"), ("trier", "Trier"),
-    ("cottbus", "Cottbus"), ("gera", "Gera"), ("schwerin", "Schwerin"),
-    ("zwickau", "Zwickau"), ("weimar", "Weimar"), ("gotha", "Gotha"),
-    ("plauen", "Plauen"), ("görlitz", "Görlitz"), ("frankfurt oder",
-                                                   "Frankfurt (Oder)"),
-    ("brandenburg", "Brandenburg an der Havel"), ("hildesheim", "Hildesheim"),
-    ("salzgitter", "Salzgitter"), ("bamberg", "Bamberg"),
-    ("bayreuth", "Bayreuth"), ("passau", "Passau"), ("konstanz", "Konstanz"),
-    ("flensburg", "Flensburg"), ("stralsund", "Stralsund"),
-    ("greifswald", "Greifswald"), ("wismar", "Wismar"),
-    ("neubrandenburg", "Neubrandenburg"), ("sylt", "Sylt"),
-    ("garmisch", "Garmisch-Partenkirchen"),
+    ("frankfurt", "Frankfurt am Main"),
+    ("frankfurt am main", "Frankfurt am Main"),
+    ("leipzig", "Leipzig"),
 ]
 
 

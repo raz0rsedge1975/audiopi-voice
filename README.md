@@ -121,6 +121,36 @@ Auf neueren Systemen kann in `config.json` stattdessen direkt
 cd ~/voice && python3 voice_commands.py
 ```
 
+### Sperrliste für Schalter (`switch_locks.json`)
+
+Wird beim ersten Start automatisch mit allen gefundenen Shelly-Schaltern
+angelegt (nicht im Repository). Pro Schalter (Schlüssel = Shelly-ID +
+Komponente, bleibt beim Umbenennen gleich) lässt sich festlegen, was per
+Sprache erlaubt ist:
+
+```json
+{
+  "_note": "mode: switchable | on_only | off_only | blocked",
+  "switches": {
+    "shelly1minig3-a8032ab12345/switch:0": {
+      "name": "schalter heizung garage",
+      "mode": "on_only"
+    }
+  }
+}
+```
+
+| `mode` | per Sprache |
+|---|---|
+| `switchable` | ein und aus (Standard für neue Schalter) |
+| `on_only` | nur einschalten (z. B. Geräte, die nach Stromtrennung nicht wieder ins WLAN finden) |
+| `off_only` | nur ausschalten |
+| `blocked` | gar nicht schalten |
+
+Status abfragen geht immer. Änderungen gelten ohne Neustart. Unbekannter
+Wert = `blocked`; ist die Datei kein gültiges JSON, wird nicht geschaltet
+und die Datei nicht überschrieben.
+
 ### Als Dienst (Autostart)
 
 ```bash

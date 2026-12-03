@@ -25,8 +25,14 @@ skills.json (optional):
         "timeout": 5,             # s für Abfragen
         "refresh": 600,           # s, Namen im Hintergrund abgleichen (0=aus)
         "confirm_timeout": 8,     # s für die Bestätigung
-        "exclude": ["shelly1minig3-a8032ab12345"]   # ID oder ID/switch:0
+        "locks": "switch_locks.json"
     }
+
+Sperrliste switch_locks.json (nicht im Repository): wird automatisch mit
+allen gefundenen Schaltern gefüllt (mode "switchable"); pro Schalter
+änderbar auf "on_only" (nur einschalten), "off_only" (nur ausschalten)
+oder "blocked" (gar nicht). Unbekannter Wert = blocked; kaputte Datei =
+Schalten deaktiviert (wird dann nie überschrieben).
 """
 import json
 import os
@@ -56,11 +62,19 @@ class ShellyRpc:
             raise ValueError("RPC-Fehler {}".format(data["error"]))
         return data["result"]
 
+    def status(self, kind, number):
+        """Status einer Komponente (output, errors, ...)."""
+        return self.call("{}.GetStatus".format(self.METHOD[kind]),
+                         {"id": number})
+
+    def config(self, kind, number):
+        """Konfiguration einer Komponente (auto_off, auto_on, ...)."""
+        return self.call("{}.GetConfig".format(self.METHOD[kind]),
+                         {"id": number})
+
     def output(self, kind, number):
         """Zustand einer Komponente: True/False/None (unbekannt)."""
-        result = self.call("{}.GetStatus".format(self.METHOD[kind]),
-                           {"id": number})
-        return result.get("output")
+        return self.status(kind, number).get("output")
 
     def set_output(self, kind, number, on):
         self.call("{}.Set".format(self.METHOD[kind]),
@@ -176,13 +190,14 @@ class SwitchInventory:
             if not base and c.device_name:
                 base = self.text.normalize(c.device_name)
                 if len(per_device[c.device_id]) > 1:
-                    base = "{} {}".format(base, c.number + 1)
+                    base = "{} {}".format(
+                        base, self.text.number_word(c.number + 1))
             if not base:
                 counter += 1
                 base = "schalter {}".format(counter)
             spoken, n = base, 2
             while spoken in used:                 # doppelte Namen
-                spoken = "{} {}".format(base, n)
+                spoken = "{} {}".format(base, self.text.number_word(n))
                 n += 1
             used.add(spoken)
             c.spoken = spoken
@@ -274,58 +289,252 @@ class SwitchCache:
             print("  switches: Cache nicht speicherbar: {}".format(e))
 
 
+class SwitchLocks:
+    """Sperrliste switch_locks.json: welcher Schalter per Sprache in welche
+    Richtung geschaltet werden darf. Schlüssel = feste uid.
+
+    Fehlt die Datei, wird sie angelegt; neue Schalter kommen als
+    "switchable" dazu, Namen werden nachgeführt, verschwundene markiert.
+    Ist die Datei kaputt, wird sie nie überschrieben und Schalten ist
+    gesperrt (im Zweifel blockieren, nicht freigeben)."""
+
+    MODES = ("switchable", "on_only", "off_only", "blocked")
+    LABEL = {"on_only": "nur einschalten", "off_only": "nur ausschalten",
+             "blocked": "gesperrt"}
+    NOTE = "mode: switchable | on_only | off_only | blocked"
+
+    def __init__(self, path):
+        self.path = path
+        self.data, self.error, self.mtime = None, None, None
+
+    def _mtime(self):
+        try:
+            return os.stat(self.path).st_mtime
+        except OSError:
+            return None
+
+    def load(self):
+        """Datei (neu) lesen, wenn sie sich geändert hat. True = gültig."""
+        mtime = self._mtime()
+        if mtime is None:
+            self.data, self.error, self.mtime = None, None, None
+            return False
+        if mtime == self.mtime:
+            return self.error is None and self.data is not None
+        self.mtime = mtime
+        try:
+            with open(self.path, encoding="utf-8") as f:
+                data = json.load(f)
+            if not isinstance(data.get("switches", {}), dict):
+                raise ValueError('"switches" ist kein Objekt')
+            self.data, self.error = data, None
+            for uid, entry in data.get("switches", {}).items():
+                mode = (entry or {}).get("mode", "switchable")
+                if mode not in self.MODES:
+                    print('  !! switch_locks.json: unbekannter mode "{}" '
+                          "bei {} – wird wie blocked behandelt".format(
+                              mode, uid))
+            return True
+        except (OSError, ValueError, AttributeError) as e:
+            self.data, self.error = None, str(e)
+            print("  !! switch_locks.json fehlerhaft ({}) – Schalten "
+                  "deaktiviert".format(e))
+            return False
+
+    @property
+    def broken(self):
+        self.load()
+        return self.error is not None
+
+    def mode(self, comp):
+        """switchable/on_only/off_only/blocked; None = Datei kaputt."""
+        if self.broken:
+            return None
+        entry = ((self.data or {}).get("switches") or {}).get(comp.uid) or {}
+        mode = entry.get("mode", "switchable")
+        return mode if mode in self.MODES else "blocked"
+
+    def allowed(self, comp, target):
+        mode = self.mode(comp)
+        if mode is None or mode == "blocked":
+            return False
+        if mode == "on_only":
+            return bool(target)
+        if mode == "off_only":
+            return not target
+        return True
+
+    def sync(self, comps):
+        """Datei mit der Schalterliste abgleichen (nur Hauptthread)."""
+        exists = self._mtime() is not None
+        if exists and not self.load():
+            return                       # kaputt: nicht anfassen
+        data = self.data or {"_note": self.NOTE, "switches": {}}
+        switches = data.setdefault("switches", {})
+        present = {c.uid for c in comps}
+        added = renamed = missing = 0
+        for c in comps:
+            entry = switches.get(c.uid)
+            if entry is None:
+                switches[c.uid] = {"name": c.spoken, "mode": "switchable"}
+                added += 1
+                continue
+            if entry.get("name") != c.spoken:
+                entry["name"] = c.spoken
+                renamed += 1
+            if entry.pop("missing", None):
+                renamed += 1             # wieder da
+        for uid, entry in switches.items():
+            if uid not in present and not entry.get("missing"):
+                entry["missing"] = True
+                missing += 1
+        if exists and not (added or renamed or missing):
+            self._summary(switches)
+            return
+        tmp = self.path + ".part"
+        try:
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False, indent=2)
+            os.replace(tmp, self.path)
+        except OSError as e:
+            print("  !! switch_locks.json nicht schreibbar: {}".format(e))
+            return
+        self.data, self.error, self.mtime = data, None, self._mtime()
+        if exists:
+            print("  switch_locks.json ergänzt: {} neu, {} geändert, {} "
+                  "fehlen".format(added, renamed, missing))
+        else:
+            print("  switch_locks.json angelegt ({} Schalter)".format(
+                len(switches)))
+
+    def _summary(self, switches):
+        counts = {}
+        for entry in switches.values():
+            mode = (entry or {}).get("mode", "switchable")
+            counts[mode] = counts.get(mode, 0) + 1
+        print("  switch_locks.json: {} Schalter{}".format(
+            len(switches), "".join(", {} {}".format(n, self.LABEL[m])
+                                   for m, n in sorted(counts.items())
+                                   if m in self.LABEL)))
+
+
+class SwitchReading:
+    """Ergebnis einer Abfrage: erreichbar, Zustand, Fehler des Shelly."""
+
+    ERRORS = {"overtemp": "Übertemperatur", "overpower": "Überlast",
+              "overvoltage": "Überspannung", "undervoltage": "Unterspannung",
+              "overcurrent": "Überstrom"}
+
+    def __init__(self, reachable, output=None, errors=()):
+        self.reachable, self.output = reachable, output
+        self.errors = [self.ERRORS.get(e, e) for e in errors or ()]
+
+    @classmethod
+    def from_status(cls, status):
+        return cls(True, status.get("output"), status.get("errors"))
+
+
 class SwitchControl:
-    """Ein Schaltvorgang: Zustand lesen und ansagen, Sicherheitsrückfrage,
-    schalten, Zustand prüfen und ansagen."""
+    """Ein Schaltvorgang: Sperrliste prüfen, Zustand lesen und ansagen,
+    Sicherheitsrückfrage, schalten, Zustand prüfen und ansagen – mit allen
+    Randfällen (nicht erreichbar, unbekannt, Fehler, inzwischen geändert,
+    langsames Relais, Zeitschaltung, kein Netz)."""
 
     VERB = {True: "einschalten", False: "ausschalten"}
     NOUN = {True: "Einschalten", False: "Ausschalten"}
     WORD = {True: "an", False: "aus"}
-    SETTLE = 0.5                     # s bis zur Kontrolle nach dem Schalten
+    SETTLE = 0.5                     # s bis zur ersten Kontrolle
+    RECHECK = 1.5                    # s bis zur zweiten Kontrolle
 
-    def __init__(self, skill, timeout=5, confirm_timeout=8.0, exclude=()):
-        self.skill, self.ctx = skill, skill.ctx
+    def __init__(self, skill, locks, timeout=5, confirm_timeout=8.0):
+        self.skill, self.ctx, self.locks = skill, skill.ctx, locks
         self.timeout, self.confirm_timeout = timeout, confirm_timeout
-        self.exclude = {e.strip() for e in exclude if e}
 
     def _say(self, text):
         self.ctx.speech.say(text[:1].upper() + text[1:])
 
-    def excluded(self, comp):
-        return bool({comp.device_id, comp.uid, comp.spoken} & self.exclude)
+    # --- Lesen ---------------------------------------------------------
+    def _query(self, comp):
+        try:
+            return SwitchReading.from_status(
+                comp.rpc(self.timeout).status(comp.kind, comp.number))
+        except (requests.RequestException, ValueError):
+            return SwitchReading(False)
 
-    def read(self, uid):
-        """(komponente, zustand). Zustand None = nicht erreichbar.
-        Antwortet der Shelly nicht, wird einmal das Netz durchsucht (neue IP
-        per DHCP?) und mit der neuen Adresse erneut gefragt."""
+    def read(self, uid, rescan=True):
+        """(komponente, SwitchReading). Antwortet der Shelly nicht, wird
+        (rescan=True, Netz vorhanden) einmal das Netz durchsucht – neue IP
+        per DHCP? – und mit der neuen Adresse erneut gefragt."""
         comp = self.skill.find(uid)
         if comp is None:
-            return None, None
-        try:
-            return comp, comp.rpc(self.timeout).output(comp.kind, comp.number)
-        except (requests.RequestException, ValueError):
-            pass
+            return None, SwitchReading(False)
+        reading = self._query(comp)
+        if reading.reachable or not rescan or not self.ctx.network_ok():
+            return comp, reading
         print("  {} nicht erreichbar unter {} – suche neu".format(
             comp.spoken, comp.host))
         self.ctx.speech.say_wait()
         self.skill.rescan(announce=False)
         fresh = self.skill.find(uid)
         if fresh is None or fresh.host == comp.host:
-            return fresh or comp, None
-        try:
-            return fresh, fresh.rpc(self.timeout).output(fresh.kind,
-                                                         fresh.number)
-        except (requests.RequestException, ValueError):
-            return fresh, None
+            return fresh or comp, reading
+        return fresh, self._query(fresh)
 
+    def _unreachable(self, comp):
+        if not self.ctx.network_ok():
+            return "Kein Netzwerk, {} ist nicht erreichbar.".format(
+                comp.spoken)
+        return "{} ist nicht erreichbar.".format(comp.spoken)
+
+    def _errors(self, comp, reading):
+        return " Achtung, {} meldet {}.".format(
+            comp.spoken, " und ".join(reading.errors)) \
+            if reading.errors else ""
+
+    def _timer(self, comp, target):
+        """Hinweis auf eine Zeitschaltung im Shelly (auto_off/auto_on)."""
+        try:
+            cfg = comp.rpc(self.timeout).config(comp.kind, comp.number)
+        except (requests.RequestException, ValueError):
+            return ""
+        key = "auto_off" if target else "auto_on"
+        if not cfg.get(key):
+            return ""
+        delay = float(cfg.get(key + "_delay") or 0)
+        if delay >= 3600 and delay % 3600 == 0:
+            amount = self.ctx.text.phrase(delay / 3600, "Stunde", "dat")
+        elif delay >= 60:
+            amount = self.ctx.text.phrase(round(delay / 60), "Minute", "dat")
+        else:
+            amount = self.ctx.text.phrase(delay, "Sekunde", "dat")
+        return " und schaltet nach {} automatisch {}".format(
+            amount, "aus" if target else "wieder ein")
+
+    # --- Befehle -------------------------------------------------------
     def status(self, uid):
-        comp, state = self.read(uid)
+        comp, reading = self.read(uid)
         if comp is None:
             self._say("Dieser Schalter ist nicht mehr vorhanden.")
-        elif state is None:
-            self._say("{} ist nicht erreichbar.".format(comp.spoken))
+        elif not reading.reachable:
+            self._say(self._unreachable(comp))
+        elif reading.output is None:
+            self._say("Zustand von {} ist unbekannt.{}".format(
+                comp.spoken, self._errors(comp, reading)))
         else:
-            self._say("{} ist {}.".format(comp.spoken, self.WORD[state]))
+            self._say("{} ist {}.{}".format(
+                comp.spoken, self.WORD[reading.output],
+                self._errors(comp, reading)))
+
+    def _denied(self, comp, target):
+        mode = self.locks.mode(comp)
+        if mode is None:
+            return "Sperrliste fehlerhaft, Schalten ist deaktiviert."
+        if mode == "blocked":
+            return "{} darf per Sprache nicht geschaltet werden.".format(
+                comp.spoken)
+        return "{} darf per Sprache nicht {}.".format(
+            comp.spoken, "eingeschaltet werden" if target
+            else "ausgeschaltet werden")
 
     def request(self, uid, target):
         """target: True = ein, False = aus, None = umschalten."""
@@ -333,25 +542,36 @@ class SwitchControl:
         if comp is None:
             self._say("Dieser Schalter ist nicht mehr vorhanden.")
             return
-        if self.excluded(comp):
-            self._say("{} darf per Sprache nicht geschaltet werden.".format(
-                comp.spoken))
+        if self.locks.broken:
+            self._say("Sperrliste fehlerhaft, Schalten ist deaktiviert.")
             return
-        comp, state = self.read(uid)
-        if state is None:
-            self._say("{} ist nicht erreichbar.".format(comp.spoken))
+        comp, reading = self.read(uid)
+        if not reading.reachable:
+            self._say(self._unreachable(comp))
             return
+        if reading.output is None:
+            self._say("Zustand von {} ist unbekannt, ich schalte nicht.{}"
+                      .format(comp.spoken, self._errors(comp, reading)))
+            return
+        state = reading.output
         if target is None:
             target = not state
+        if not self.locks.allowed(comp, target):
+            self._say(self._denied(comp, target))
+            return
         if state == target:
-            self._say("{} ist bereits {}.".format(comp.spoken,
-                                                  self.WORD[state]))
+            self._say("{} ist bereits {}.{}".format(
+                comp.spoken, self.WORD[state], self._errors(comp, reading)))
+            return
+        if reading.errors and target:
+            self._say("{} kann wegen {} nicht eingeschaltet werden.".format(
+                comp.spoken, " und ".join(reading.errors)))
             return
         verb = self.VERB[target]
-        question = "{} ist {}. Zum {} sag: ja {}.".format(
-            comp.spoken, self.WORD[state], self.NOUN[target], verb)
-        question = question[:1].upper() + question[1:]
-        self.ctx.confirm(question, "ja " + verb,
+        question = "{} ist {}.{} Zum {} sag: ja {}.".format(
+            comp.spoken, self.WORD[state], self._errors(comp, reading),
+            self.NOUN[target], verb)
+        self.ctx.confirm(question[:1].upper() + question[1:], "ja " + verb,
                          lambda: self.switch(uid, target),
                          lambda: self.cancelled(uid, state),
                          self.confirm_timeout)
@@ -361,23 +581,47 @@ class SwitchControl:
         if comp is None:
             self._say("Dieser Schalter ist nicht mehr vorhanden.")
             return
+        if not self.locks.allowed(comp, target):      # Datei geändert?
+            self._say(self._denied(comp, target))
+            return
+        comp, before = self.read(uid, rescan=False)
+        if not before.reachable:
+            self._say("{} ist nicht mehr erreichbar, nichts geschaltet."
+                      .format(comp.spoken))
+            return
+        if before.output == target:
+            self._say("{} ist inzwischen bereits {}.".format(
+                comp.spoken, self.WORD[target]))
+            return
         print("  schalte {} ({}) {}".format(comp.spoken, comp.uid,
                                             self.WORD[target]))
+        sent = True
         try:
             comp.rpc(self.timeout).set_output(comp.kind, comp.number, target)
         except (requests.RequestException, ValueError) as e:
-            print("  Schalten fehlgeschlagen: {}".format(e))
+            sent = False
+            print("  Schaltbefehl fehlgeschlagen: {}".format(e))
         time.sleep(self.SETTLE)
-        comp, state = self.read(uid)
-        if state is None:
-            self._say("Schalten fehlgeschlagen, {} ist nicht erreichbar."
-                      .format(comp.spoken))
-        elif state != target:
-            self._say("Schalten fehlgeschlagen, {} ist weiterhin {}.".format(
-                comp.spoken, self.WORD[state]))
+        comp, after = self.read(uid, rescan=False)
+        if after.reachable and after.output != target:
+            time.sleep(self.RECHECK)                  # langsames Relais
+            comp, after = self.read(uid, rescan=False)
+        errors = self._errors(comp, after)
+        if not after.reachable:
+            self._say("Geschaltet, aber der Zustand von {} ist unbekannt, "
+                      "der Shelly antwortet nicht.".format(comp.spoken)
+                      if sent else "Schalten fehlgeschlagen, {} ist nicht "
+                      "erreichbar.".format(comp.spoken))
+        elif after.output == target:
+            self._say("{} ist jetzt {}{}.{}".format(
+                comp.spoken, self.WORD[target], self._timer(comp, target),
+                errors))
+        elif after.output is None:
+            self._say("Zustand von {} ist nach dem Schalten unbekannt.{}"
+                      .format(comp.spoken, errors))
         else:
-            self._say("{} ist jetzt {}.".format(comp.spoken,
-                                                self.WORD[state]))
+            self._say("Schalten fehlgeschlagen, {} ist weiterhin {}.{}"
+                      .format(comp.spoken, self.WORD[after.output], errors))
 
     def cancelled(self, uid, state):
         comp = self.skill.find(uid)
@@ -405,9 +649,10 @@ class SwitchSkill(Skill):
         self.cache = SwitchCache(self.ctx.path(
             cfg.get("cache", "switches_cache.json")))
         self.states = SwitchStates(cfg.get("state_timeout", 3))
-        self.control = SwitchControl(self, timeout,
-                                     float(cfg.get("confirm_timeout", 8)),
-                                     cfg.get("exclude", []))
+        self.locks = SwitchLocks(self.ctx.path(
+            cfg.get("locks", "switch_locks.json")))
+        self.control = SwitchControl(self, self.locks, timeout,
+                                     float(cfg.get("confirm_timeout", 8)))
         self.refresh = float(cfg.get("refresh", 600))
         self.dispatcher = None
         self.lock = threading.Lock()
@@ -426,6 +671,8 @@ class SwitchSkill(Skill):
         else:
             self.comps, self.from_cache = self.cache.load(), True
         self.report()
+        if self.comps:
+            self.locks.sync(self.comps)
 
     # --- Liste ---------------------------------------------------------
     def find(self, uid):
@@ -447,8 +694,11 @@ class SwitchSkill(Skill):
         for c in self.comps:
             line = "  {:<26} {} {:<3} ({}, {}) {}".format(
                 c.spoken, "<-", c.state_text(), c.model, c.host, c.uid)
-            if self.control.excluded(c):
-                line += "  [gesperrt]"
+            mode = self.locks.mode(c)
+            if mode is None:
+                line += "  [Sperrliste fehlerhaft]"
+            elif mode in SwitchLocks.LABEL:
+                line += "  [{}]".format(SwitchLocks.LABEL[mode])
             bad = self._missing_words(c.spoken)
             if bad:
                 line += "   !! Vosk kennt nicht: {}".format(", ".join(bad))
@@ -480,6 +730,8 @@ class SwitchSkill(Skill):
             if changes.names_changed:
                 print("  Schalter geändert: {}".format(changes.text()))
             self.report()
+        if changes.names_changed and comps:
+            self.locks.sync(comps)
         return changes
 
     def rescan(self, announce=True):
