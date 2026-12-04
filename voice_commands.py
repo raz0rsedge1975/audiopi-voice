@@ -1722,7 +1722,9 @@ class AudioPlayer:
         return 0
 
     def play(self, source, is_file=False, title=None, volume=None):
-        """volume: mpv-Lautstärke in % für diese Wiedergabe (z. B. leise
+        """is_file: Position beim Anhalten merken und dort fortsetzen
+        (Dateien, auch Podcast-Folgen im Netz); False = Live-Stream.
+        volume: mpv-Lautstärke in % für diese Wiedergabe (z. B. leise
         abgemischte Podcasts lauter); None = Standard (music_volume).
         mpv rechnet kubisch: 40 % sind nur etwa -24 dB."""
         self.stop()
@@ -3493,6 +3495,9 @@ class WakeSession:
         self.choices = {}             # Antwortwörter -> Befehl (Rückfrage)
         self.pending = None           # offene Sicherheitsrückfrage
         self.confirm_conf = 0.85
+        self.background = False       # stilles Fenster, Wiedergabe läuft
+        self.playback_window = 5.0
+        self.playback_conf = 0.9      # je Wort, Befehl während Wiedergabe
         self.transcriber = transcriber
         self.deadline = None
         self.unknown_said = False
@@ -3509,6 +3514,56 @@ class WakeSession:
         self.feedback.listening()
         self.feedback.warn()          # nur bei Fehlerzustand
         self.deadline = time.time() + self.window
+
+    def _playing(self):
+        return self.player is not None and self.player.playing()
+
+    def _open_background(self):
+        """Wake-Word während einer Wiedergabe: stilles Fenster – LED blau,
+        kein Ton, die Wiedergabe läuft weiter. Erst ein gültiger Befehl
+        hält sie an (kein Kreislauf durch "computer" aus dem Lautsprecher)."""
+        self.background = True
+        self.unknown_said = True      # kein "Befehl unbekannt"
+        self.choices = {}
+        self.feedback.leds.show("listen")
+        self.deadline = time.time() + self.playback_window
+        print("  stilles Fenster ({:.0f} s), Wiedergabe läuft weiter".format(
+            self.playback_window))
+
+    def _strict_command(self, words, utterance):
+        """Befehl während der Wiedergabe: exakt (ohne Ergänzung), jedes
+        Wort mindestens playback_conf sicher, keine Frei-Befehle."""
+        wake = self.dispatcher.wake_word
+        words = [w for w in words if w != wake]
+        if not words:
+            return None
+        text = " ".join(words)
+        phrase = self._priority(" ".join([wake] + words)) or \
+            self.dispatcher.match(text)
+        if not phrase:
+            print("  während Wiedergabe verworfen: {} (kein exakter Befehl)"
+                  .format(text))
+            return None
+        if utterance is not None and utterance.words:
+            low = [(w, c) for w, c in utterance.words
+                   if w not in ("[unk]", wake) and c < self.playback_conf]
+            if low:
+                print("  während Wiedergabe verworfen: {} ({})".format(
+                    text, ", ".join("{}={:.2f}".format(w, c)
+                                    for w, c in low)))
+                return None
+        return phrase
+
+    def _run_over_playback(self, phrase):
+        """Gültiger Befehl während der Wiedergabe: erst jetzt anhalten,
+        ausführen, danach (über _close) fortsetzen."""
+        print("  Befehl während Wiedergabe: {} -> Wiedergabe angehalten"
+              .format(phrase))
+        self.background = False
+        if self.player:
+            self.player.suspend()
+        self._run(phrase, False)
+        return True
 
     def end(self):
         """Zuhörfenster von außen schließen (z. B. vor dem Schlaf)."""
@@ -3547,6 +3602,7 @@ class WakeSession:
     def _close(self):
         self.deadline = None
         self.choices = {}
+        self.background = False
         if self.player:
             self.player.resume()
 
@@ -3644,6 +3700,9 @@ class WakeSession:
         utterance (Text, Rohtext, Audio) wird für Frei-Befehle gebraucht."""
         wake = self.dispatcher.wake_word
         words = text.split()
+        if self.background and self.listening:     # stilles Fenster
+            phrase = self._strict_command(words, utterance)
+            return self._run_over_playback(phrase) if phrase else False
         phrase = self._priority(text)
         if phrase and not self.listening and \
                 self.gate.playback_base() is not None and \
@@ -3670,6 +3729,14 @@ class WakeSession:
                 return False
             if not self.gate.wake_ok(utterance):
                 return False
+            if self._playing():                    # Wiedergabe läuft
+                rest = words[words.index(wake) + 1:]
+                phrase = self._strict_command(rest, utterance) if rest \
+                    else None
+                if phrase:
+                    return self._run_over_playback(phrase)
+                self._open_background()
+                return True
             rest = " ".join(words[words.index(wake) + 1:])
             ok, tolerant = self.gate.command_check(utterance) if rest \
                 else (True, True)
@@ -3715,6 +3782,11 @@ class WakeSession:
         return True                                  # Mikro leeren
 
     def handle_partial(self, partial):
+        if self.background and self.listening:
+            return None      # stilles Fenster: nur fertige Sätze zählen
+        return self._handle_partial(partial)
+
+    def _handle_partial(self, partial):
         """Zwischenergebnis auswerten, ohne auf die Sprechpause zu warten.
 
         Rückgabe: "flush" = Befehl ausgeführt oder Wake-Word erkannt
@@ -3736,6 +3808,8 @@ class WakeSession:
             return "flush"
         if not self.listening:
             return None      # Wake-Word erst im fertigen Satz (WakeGate)
+        if self.background:
+            return None      # während Wiedergabe nur fertige, sichere Sätze
         if self.pending:
             self.keep_alive()
             return None      # Antwort erst im fertigen Satz
@@ -3759,6 +3833,12 @@ class WakeSession:
             pending, self.pending = self.pending, None
             print("  keine Bestätigung -> abgebrochen")
             self._run(None, action=pending.no)
+            return True
+        if self.listening and time.time() > self.deadline and \
+                self.background:
+            print("  kein gültiger Befehl – Wiedergabe läuft weiter")
+            self.deadline, self.background = None, False
+            self.feedback.idle()
             return True
         if self.listening and time.time() > self.deadline:
             self.deadline = None
@@ -4093,6 +4173,8 @@ class Settings:
         "confirm_min_conf": 0.85,  # Sicherheit je Wort bei Bestätigungen
         # während Radio/Audio läuft: Wake-Word strenger (eigener Lautsprecher)
         "playback_wake_conf": 0.95,
+        "playback_command_conf": 0.9,  # je Wort für Befehle während Wiedergabe
+        "playback_window": 5.0,        # s stilles Fenster während Wiedergabe
         # dB über dem Grundpegel der Wiedergabe; 0 = aus (ist der eigene
         # Lautsprecher am Mikrofon lauter als die Stimme, sperrt sonst alles)
         "playback_wake_margin": 0,
@@ -4400,6 +4482,8 @@ class VoiceAssistant:
         self.session.gate.playback = lambda: (
             self.ambient.baseline() if self.rec_mode == "wake" else None)
         self.session.confirm_conf = float(s.confirm_min_conf)
+        self.session.playback_conf = float(s.playback_command_conf)
+        self.session.playback_window = float(s.playback_window)
         self.feedback.idle()          # LED je nach Systemzustand
 
     def _preload(self):

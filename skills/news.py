@@ -56,7 +56,10 @@ class NewsSkill(Skill):
                                 "erreichbar.")
             return
         print("  news: {}".format(title or url))
-        self.ctx.player.play(url, title=self.label, volume=self.volume)
+        # is_file: Folge ist eine Datei (kein Live-Stream) -> nach einer
+        # Unterbrechung an derselben Stelle weiter statt von vorn
+        self.ctx.player.play(url, is_file=True, title=self.label,
+                             volume=self.volume)
 
     def register(self, dispatcher):
         dispatcher.register("nachrichten", self.play)

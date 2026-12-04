@@ -52,8 +52,14 @@ wenig RAM und eine schonend beschriebene microSD ausgelegt.
 - **Während Radio/Audio läuft** hört der Assistent nur auf „computer“
   (und „computer stopp“) – mit einem kleinen eigenen Erkenner statt der
   vollen Befehlsliste: weniger CPU, kein Wortsalat aus dem Lautsprecher,
-  strengere Sicherheit (`playback_wake_conf`, 0,95). Nach dem Wake-Word
-  wird die Wiedergabe angehalten und alle Befehle gelten wie sonst.
+  strengere Sicherheit (`playback_wake_conf`, 0,95). Das Wake-Word allein
+  hält die Wiedergabe **nicht** an: Es öffnet ein stilles Fenster (LED
+  blau, kein Ton, `playback_window` 5 s). Erst ein **exakter** Befehl, bei
+  dem jedes Wort sicher erkannt ist (`playback_command_conf`, 0,9), hält
+  sie an, wird ausgeführt, danach geht es weiter (Podcasts an derselben
+  Stelle). Sonst schließt das Fenster still – ein „computer“ aus dem
+  Lautsprecher unterbricht nichts. Frei-Befehle („… abspielen“, „was ist
+  …“) gehen während der Wiedergabe nicht.
   Optional ein Mindestabstand zum Grundpegel der Wiedergabe
   (`playback_wake_margin`, Standard aus).
 - **Wiedergabe-Diagnose**: Warnungen und Fehler von mpv stehen im Log;
